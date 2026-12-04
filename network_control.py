@@ -1,22 +1,30 @@
 """
 network_control.py
-Blocks/restores network access for one or more specific applications,
-instead of cutting the whole system's internet connection - so things
-like voice chat (Discord, Teams, etc.) and everything else on the PC
-keep working while only the target app(s) are cut off.
+Per-application network control for NetCutter with two engines:
 
-Implementation: Windows Filtering Platform (WFP) directly via
-fwpuclnt.dll (Base Filtering Engine / BFE) using a dynamic session.
-Talking directly to BFE avoids both netsh latency and Windows Defender
-Firewall policy-store errors (e.g. 0x80070002 / 0x2), applies and
-removes per-app blocks in <1ms, and automatically cleans up all filters
-if the process ever exits unexpectedly.
+1. Drop mode (default): Windows Filtering Platform (WFP) directly via
+   fwpuclnt.dll using a dynamic session. Applies/removes per-app block
+   filters in <1ms and drops packets while active.
+2. Packet Buffer mode: WinDivert (pydivert) per-app socket port filter
+   that intercepts inbound & outbound packets of the selected .exe(s),
+   holds them in memory in FIFO order while active, and flushes/sends
+   all held packets in a burst the instant the connection is restored.
 """
 
+from collections import deque
 import ctypes
 import os
+import socket
 import threading
+import time
 import uuid
+
+import psutil
+
+try:
+    from pydivert import Direction, Flag, Param, WinDivert
+except Exception:
+    Direction = Flag = Param = WinDivert = None
 
 _fwpuclnt = ctypes.WinDLL("fwpuclnt.dll")
 
@@ -27,6 +35,12 @@ FWP_UINT8 = 1
 FWP_BYTE_BLOB_TYPE = 12
 FWP_MATCH_EQUAL = 0
 FWP_ACTION_BLOCK = 0x00001001  # 0x1 | FWP_ACTION_FLAG_TERMINATING
+
+# Cap in-memory packet buffer so long Toggle sessions never exhaust RAM.
+# shortcut: 25k packet cap (~30MB max), flushes oldest packet first if exceeded
+MAX_BUFFERED_PACKETS = 25000
+PORT_REFRESH_INTERVAL_S = 0.20
+PID_CACHE_TTL_S = 2.0
 
 
 class _GUID(ctypes.Structure):
@@ -40,8 +54,7 @@ class _GUID(ctypes.Structure):
     @classmethod
     def from_str(cls, s: str):
         u = uuid.UUID(s)
-        b = u.bytes_le
-        return cls.from_buffer_copy(b)
+        return cls.from_buffer_copy(u.bytes_le)
 
 
 class _FWPM_DISPLAY_DATA0(ctypes.Structure):
@@ -189,7 +202,12 @@ _SUBLAYER_GUID = _GUID.from_str("9b4e3c21-6f18-4d0a-a2e5-7c1b8e904d31")
 
 _lock = threading.Lock()
 _engine = ctypes.c_void_p()
-_active_filter_ids = []
+_active_filter_ids: list[int] = []
+
+# Packet buffer state
+_buf_stop_event = threading.Event()
+_buf_thread: threading.Thread | None = None
+_buf_queue: deque = deque()
 
 
 def is_admin() -> bool:
@@ -197,6 +215,10 @@ def is_admin() -> bool:
         return ctypes.windll.shell32.IsUserAnAdmin() != 0
     except Exception:
         return False
+
+
+def buffered_count() -> int:
+    return len(_buf_queue)
 
 
 def _ensure_engine():
@@ -215,14 +237,11 @@ def _ensure_engine():
     if rc != 0:
         raise RuntimeError(f"WFP FwpmEngineOpen0 failed (0x{rc:08X})")
 
-    # Dedicated high-weight sublayer ensures Windows Firewall Allow rules
-    # in other sublayers cannot override our block filters.
     sublayer = _FWPM_SUBLAYER0()
     sublayer.subLayerKey = _SUBLAYER_GUID
     sublayer.displayData.name = "NetCutter Block Sublayer"
     sublayer.weight = 0xFFFF
     rc_sl = _fwpuclnt.FwpmSubLayerAdd0(handle, ctypes.byref(sublayer), None)
-    # 0x80320009 = FWP_E_ALREADY_EXISTS
     if rc_sl not in (0, 0x80320009):
         _fwpuclnt.FwpmEngineClose0(handle)
         raise RuntimeError(f"WFP FwpmSubLayerAdd0 failed (0x{rc_sl:08X})")
@@ -231,8 +250,223 @@ def _ensure_engine():
     return _engine
 
 
-def cut_apps(program_paths):
-    """Blocks all inbound and outbound traffic for each given .exe via WFP."""
+def _get_target_ports(
+    norm_paths: set[str], pid_cache: dict[int, str | None]
+) -> tuple[set[int], set[int]]:
+    tcp_ports: set[int] = set()
+    udp_ports: set[int] = set()
+    try:
+        conns = psutil.net_connections(kind="inet")
+    except Exception:
+        return tcp_ports, udp_ports
+
+    for conn in conns:
+        pid = conn.pid
+        if not pid or not conn.laddr:
+            continue
+        if pid not in pid_cache:
+            try:
+                exe = psutil.Process(pid).exe()
+                pid_cache[pid] = (
+                    os.path.normcase(os.path.realpath(exe)) if exe else None
+                )
+            except Exception:
+                pid_cache[pid] = None
+        if pid_cache[pid] not in norm_paths:
+            continue
+        port = conn.laddr.port
+        if not port:
+            continue
+        if conn.type == socket.SOCK_STREAM:
+            tcp_ports.add(port)
+        elif conn.type == socket.SOCK_DGRAM:
+            udp_ports.add(port)
+
+    return tcp_ports, udp_ports
+
+
+def _build_divert_filter(
+    tcp_ports: set[int], udp_ports: set[int]
+) -> tuple[str | None, bool]:
+    if not tcp_ports and not udp_ports:
+        return None, True
+
+    if len(tcp_ports) + len(udp_ports) <= 60:
+        out_parts = []
+        in_parts = []
+        if tcp_ports:
+            t_src = " or ".join(f"tcp.SrcPort == {p}" for p in sorted(tcp_ports))
+            t_dst = " or ".join(f"tcp.DstPort == {p}" for p in sorted(tcp_ports))
+            out_parts.append(f"(tcp and ({t_src}))")
+            in_parts.append(f"(tcp and ({t_dst}))")
+        if udp_ports:
+            u_src = " or ".join(f"udp.SrcPort == {p}" for p in sorted(udp_ports))
+            u_dst = " or ".join(f"udp.DstPort == {p}" for p in sorted(udp_ports))
+            out_parts.append(f"(udp and ({u_src}))")
+            in_parts.append(f"(udp and ({u_dst}))")
+
+        flt = (
+            f"(outbound and ({' or '.join(out_parts)})) or "
+            f"((inbound or loopback) and ({' or '.join(in_parts)}))"
+        )
+        ok, _, _ = WinDivert.check_filter(flt)
+        if ok:
+            return flt, True
+
+    return "tcp or udp", False
+
+
+def _packet_matches_ports(pkt, tcp_ports: set[int], udp_ports: set[int]) -> bool:
+    proto = pkt.protocol[0]
+    ports = tcp_ports if proto == 6 else (udp_ports if proto == 17 else None)
+    if not ports:
+        return False
+    if pkt.direction == Direction.OUTBOUND and pkt.src_port in ports:
+        return True
+    if (pkt.direction == Direction.INBOUND or pkt.loopback) and pkt.dst_port in ports:
+        return True
+    return False
+
+
+def _open_recv_handle(flt: str):
+    h = WinDivert(flt)
+    h.open()
+    try:
+        h.set_param(Param.QUEUE_LEN, 8192)
+        h.set_param(Param.QUEUE_SIZE, 16777216)
+    except Exception:
+        pass
+    return h
+
+
+def _buffer_worker(norm_paths: set[str], send_handle, stop_event: threading.Event):
+    recv_handle = None
+    active_ports: tuple[frozenset[int], frozenset[int]] = (frozenset(), frozenset())
+    kernel_filtered = True
+    tcp_ports: set[int] = set()
+    udp_ports: set[int] = set()
+    pid_cache: dict[int, str | None] = {}
+    last_port_scan = 0.0
+    last_cache_clear = time.monotonic()
+
+    try:
+        while not stop_event.is_set():
+            now = time.monotonic()
+            if now - last_port_scan >= PORT_REFRESH_INTERVAL_S:
+                if now - last_cache_clear >= PID_CACHE_TTL_S:
+                    pid_cache.clear()
+                    last_cache_clear = now
+                tcp_ports, udp_ports = _get_target_ports(norm_paths, pid_cache)
+                new_key = (frozenset(tcp_ports), frozenset(udp_ports))
+                last_port_scan = now
+
+                if new_key != active_ports:
+                    if recv_handle is not None:
+                        try:
+                            recv_handle.close()
+                        except Exception:
+                            pass
+                        recv_handle = None
+                    active_ports = new_key
+                    flt, kernel_filtered = _build_divert_filter(tcp_ports, udp_ports)
+                    if flt is not None:
+                        try:
+                            recv_handle = _open_recv_handle(flt)
+                        except Exception:
+                            recv_handle = None
+
+            if recv_handle is None:
+                stop_event.wait(0.05)
+                continue
+
+            try:
+                pkt = recv_handle.recv(timeout=0.02)
+            except TimeoutError:
+                continue
+            except Exception:
+                continue
+
+            if kernel_filtered or _packet_matches_ports(pkt, tcp_ports, udp_ports):
+                if len(_buf_queue) >= MAX_BUFFERED_PACKETS:
+                    oldest = _buf_queue.popleft()
+                    try:
+                        send_handle.send(oldest, recalculate_checksum=False)
+                    except Exception:
+                        pass
+                _buf_queue.append(pkt)
+            else:
+                try:
+                    send_handle.send(pkt, recalculate_checksum=False)
+                except Exception:
+                    pass
+    finally:
+        # Close capture filter BEFORE re-injecting so flushed packets cannot be re-captured.
+        if recv_handle is not None:
+            try:
+                recv_handle.close()
+            except Exception:
+                pass
+        while _buf_queue:
+            pkt = _buf_queue.popleft()
+            try:
+                send_handle.send(pkt, recalculate_checksum=False)
+            except Exception:
+                pass
+        try:
+            send_handle.close()
+        except Exception:
+            pass
+
+
+def _start_packet_buffer(program_paths):
+    global _buf_thread
+    if WinDivert is None:
+        raise RuntimeError(
+            "pydivert (WinDivert) is not available. Install pydivert to use Packet Buffer mode."
+        )
+
+    norm_paths = set()
+    for p in program_paths:
+        ap = os.path.normpath(os.path.abspath(p))
+        if not os.path.isfile(ap):
+            raise RuntimeError(f"Target executable not found: {ap}")
+        norm_paths.add(os.path.normcase(ap))
+        norm_paths.add(os.path.normcase(os.path.realpath(ap)))
+
+    # Open SEND_ONLY handle synchronously so Administrator/driver errors surface immediately.
+    send_handle = WinDivert("false", flags=Flag.SEND_ONLY)
+    send_handle.open()
+
+    _buf_queue.clear()
+    _buf_stop_event.clear()
+    _buf_thread = threading.Thread(
+        target=_buffer_worker,
+        args=(norm_paths, send_handle, _buf_stop_event),
+        daemon=True,
+    )
+    _buf_thread.start()
+
+
+def _stop_packet_buffer():
+    global _buf_thread
+    thread = _buf_thread
+    if thread is None:
+        return
+    _buf_stop_event.set()
+    _buf_thread = None
+    if thread is not threading.current_thread():
+        thread.join(timeout=3.0)
+
+
+def cut_apps(program_paths, buffer_packets: bool = False):
+    """Cuts or buffers traffic for each given .exe."""
+    if buffer_packets:
+        with _lock:
+            if _buf_thread is not None:
+                return
+            _start_packet_buffer(program_paths)
+        return
+
     with _lock:
         engine = _ensure_engine()
         for path in program_paths:
@@ -266,14 +500,21 @@ def cut_apps(program_paths):
                         engine, ctypes.byref(flt), None, ctypes.byref(fid)
                     )
                     if rc_add != 0:
-                        raise RuntimeError(f"WFP FwpmFilterAdd0 failed (0x{rc_add:08X})")
+                        raise RuntimeError(
+                            f"WFP FwpmFilterAdd0 failed (0x{rc_add:08X})"
+                        )
                     _active_filter_ids.append(fid.value)
             finally:
                 _fwpuclnt.FwpmFreeMemory0(ctypes.byref(blob_ptr))
 
 
 def restore_apps():
-    """Removes the active WFP block filters."""
+    """Restores traffic: flushes any buffered packets and removes any WFP filters."""
+    with _lock:
+        has_buf = _buf_thread is not None
+    if has_buf:
+        _stop_packet_buffer()
+
     with _lock:
         if not _engine.value or not _active_filter_ids:
             _active_filter_ids.clear()
@@ -287,7 +528,7 @@ def restore_apps():
 
 
 def force_clean():
-    """Removes any active filters and closes the dynamic WFP session."""
+    """Flushes/stops packet buffer, removes WFP filters, and closes WFP session."""
     global _engine
     restore_apps()
     with _lock:

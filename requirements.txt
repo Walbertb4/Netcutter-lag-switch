@@ -1,6 +1,6 @@
-customtkinter
+PySide6
+pydivert
 keyboard
 mouse
 psutil
-pywin32
 pyinstaller
