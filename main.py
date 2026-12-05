@@ -1,26 +1,10 @@
 """
-NetCutter - Test Tool
-----------------------
-A tool to instantly cut (or buffer/queue) and restore internet access
-for one or more chosen applications (not your whole PC) with a global
-hotkey (keyboard key OR mouse button). Built for testing connection-loss
-and anti-lag-switch mechanics in your own game while voice chat and
-other background apps keep working normally.
-
-Packet modes:
-  - Standard Cut (Buffer OFF): drops packets via Windows Filtering Platform.
-  - Packet Buffer (Buffer ON): holds packets in memory via WinDivert while
-    active, then flushes/sends all queued packets at once on restore.
-
-4 trigger modes:
-  - Hold   : active while the key/button is held down, restored on release
-  - Toggle : each press flips the state (active / restored)
-  - Timed  : a press activates for X seconds, then restores automatically
-  - Cycle  : a press starts a repeating On/Off loop in milliseconds until
-             pressed again to stop
-
-Must be run as Administrator (required for WFP / WinDivert and global
-keyboard/mouse hooks).
+NetCutter
+---------
+Per-application network cut, packet buffer, delay & loss utility for Windows.
+Supports independent BOTH / OUT / IN global hotkeys per mode, per-mode
+overlay toggles, click-through overlay lock, overlay scaling, and full
+session persistence.
 """
 
 import ctypes
@@ -33,15 +17,16 @@ import time
 
 import keyboard
 import mouse
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QApplication,
-    QButtonGroup,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -55,14 +40,29 @@ from PySide6.QtWidgets import (
 import network_control as net
 import process_utils
 
-# Extended window style constants (Windows) used to stop the overlay
-# from ever taking keyboard/OS focus - see Overlay._prevent_activation.
 GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_FRAMECHANGED = 0x0020
 
 MIN_PRESS_INTERVAL = 0.15
 TIMER_TICK_MS = 100
+
+MODES = ("hold", "toggle", "timed", "cycle", "delay", "loss")
+DIRS = ("both", "out", "in")
+MODE_LABELS = {
+    "hold": "Hold",
+    "toggle": "Toggle",
+    "timed": "Timed",
+    "cycle": "Cycle",
+    "delay": "Delay",
+    "loss": "Loss",
+}
 
 CONFIG_DIR = os.path.join(
     os.getenv("APPDATA") or os.path.expanduser("~"), "NetCutter"
@@ -70,10 +70,10 @@ CONFIG_DIR = os.path.join(
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
 MOUSE_NAMES = {
-    "right": "RIGHT CLICK",
-    "middle": "MIDDLE CLICK",
-    "x": "MOUSE 4",
-    "x2": "MOUSE 5",
+    "right": "M-RIGHT",
+    "middle": "M-MID",
+    "x": "M4",
+    "x2": "M5",
 }
 
 MOUSE_VKS = {
@@ -83,13 +83,6 @@ MOUSE_VKS = {
     "x2": 0x06,
 }
 VK_TO_MOUSE = {vk: btn for btn, vk in MOUSE_VKS.items()}
-
-MODE_INFO = {
-    "hold": ("Hold", "Active while held, restores on release"),
-    "toggle": ("Toggle", "Each press flips active / restored"),
-    "timed": ("Timed", "Active for X seconds, then auto-restores"),
-    "cycle": ("Cycle", "Loops On/Off until pressed again"),
-}
 
 _MODIFIER_VKS = {
     "shift": (0x10, 0xA0, 0xA1),
@@ -117,264 +110,269 @@ _CAPTURE_KB_VKS = tuple(
 
 APP_QSS = """
 QWidget {
-    color: #f4f4f5;
-    font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
-    font-size: 13px;
+    color: #e5e5e5;
+    font-family: "Segoe UI", sans-serif;
+    font-size: 12px;
 }
 
 QFrame#RootFrame {
-    background-color: #09090b;
-    border: 1px solid #24242c;
-    border-radius: 12px;
+    background-color: #050505;
+    border: 1px solid #1f1f1f;
 }
 
 QFrame#TitleBar {
-    background-color: #09090b;
-    border-top-left-radius: 12px;
-    border-top-right-radius: 12px;
-    border-bottom: 1px solid #1c1c23;
+    background-color: #050505;
+    border-bottom: 1px solid #161616;
 }
 
-QLabel#TitleText {
-    color: #f4f4f5;
+QLabel#AppTitle {
+    color: #f0f0f0;
     font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 1.5px;
+    font-weight: 600;
 }
 
-QLabel#StatusPill {
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.7px;
-    padding: 2px 9px;
-    border-radius: 5px;
+QLabel#HeaderStatus {
+    color: #666666;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 11px;
 }
-QLabel#StatusPill[state="connected"] {
-    color: #22c55e;
-    background-color: rgba(34, 197, 94, 0.12);
-    border: 1px solid rgba(34, 197, 94, 0.28);
-}
-QLabel#StatusPill[state="cut"] {
+QLabel#HeaderStatus[state="cut"] {
     color: #ef4444;
-    background-color: rgba(239, 68, 68, 0.14);
-    border: 1px solid rgba(239, 68, 68, 0.35);
 }
-QLabel#StatusPill[state="buffer"] {
+QLabel#HeaderStatus[state="buffer"] {
     color: #f59e0b;
-    background-color: rgba(245, 158, 11, 0.15);
-    border: 1px solid rgba(245, 158, 11, 0.38);
+}
+QLabel#HeaderStatus[state="shape"] {
+    color: #38bdf8;
 }
 
 QPushButton#WinBtn, QPushButton#WinCloseBtn {
     background: transparent;
     border: none;
-    color: #8e8e99;
-    font-size: 14px;
-    font-weight: 500;
-    border-radius: 6px;
-    padding: 0px;
+    color: #777777;
+    font-size: 12px;
+    border-radius: 0px;
 }
 QPushButton#WinBtn:hover {
-    background-color: #1c1c23;
-    color: #f4f4f5;
+    background-color: #141414;
+    color: #ededed;
 }
 QPushButton#WinCloseBtn:hover {
-    background-color: #dc2626;
+    background-color: #c42b1c;
     color: #ffffff;
 }
 
-QFrame#Card {
-    background-color: #111115;
-    border: 1px solid #1f1f27;
-    border-radius: 10px;
+QFrame#Divider {
+    background-color: #151515;
+    max-height: 1px;
+    min-height: 1px;
 }
 
-QLabel#SectionTitle {
-    color: #7c7c87;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 1.1px;
-}
-
-QLabel#CardHeadline {
-    color: #f4f4f5;
-    font-size: 13px;
+QLabel#ColHeader {
+    color: #5a5a5a;
+    font-size: 10px;
     font-weight: 600;
 }
 
-QLabel#MutedText {
-    color: #82828e;
-    font-size: 12px;
+QLabel#Muted {
+    color: #666666;
+    font-size: 11px;
 }
 
-QLabel#TargetSummary[empty="true"] {
-    color: #ef4444;
-    font-size: 12px;
+QLabel#SelectionInfo {
+    color: #666666;
+    font-size: 11px;
 }
-QLabel#TargetSummary[empty="false"] {
-    color: #22c55e;
-    font-size: 12px;
+QLabel#SelectionInfo[has_sel="true"] {
+    color: #cccccc;
 }
 
 QLineEdit {
-    background-color: #09090b;
-    border: 1px solid #25252e;
-    border-radius: 7px;
-    padding: 7px 10px;
-    color: #f4f4f5;
-    font-size: 13px;
-    selection-background-color: #3f3f46;
+    background-color: #0a0a0a;
+    border: 1px solid #1c1c1c;
+    border-radius: 3px;
+    padding: 4px 8px;
+    color: #ededed;
+    font-size: 12px;
+    selection-background-color: #333333;
 }
 QLineEdit:focus {
-    border: 1px solid #52525e;
-}
-QLineEdit#NumInput {
-    font-family: "Cascadia Mono", "Consolas", monospace;
-    font-size: 13px;
-    padding: 5px 9px;
+    border: 1px solid #3d3d3d;
+    background-color: #0d0d0d;
 }
 
-QPushButton#GhostBtn {
-    background-color: #18181f;
-    border: 1px solid #272732;
-    border-radius: 6px;
-    color: #d4d4d8;
-    font-size: 12px;
-    font-weight: 500;
-    padding: 5px 12px;
+QLineEdit#NumInput {
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 11px;
+    padding: 2px 5px;
 }
-QPushButton#GhostBtn:hover {
-    background-color: #22222b;
-    border-color: #383846;
+
+QPushButton#FlatBtn {
+    background-color: #0d0d0d;
+    border: 1px solid #1f1f1f;
+    border-radius: 3px;
+    color: #b8b8b8;
+    font-size: 11px;
+    padding: 3px 9px;
+}
+QPushButton#FlatBtn:hover {
+    background-color: #161616;
+    border-color: #2e2e2e;
     color: #ffffff;
 }
-QPushButton#GhostBtn:pressed {
-    background-color: #141419;
+QPushButton#FlatBtn:pressed {
+    background-color: #090909;
 }
 
-QPushButton#TogglePill {
-    background-color: #18181f;
-    border: 1px solid #2a2a35;
-    border-radius: 7px;
-    color: #9ca3af;
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.6px;
-    padding: 6px 14px;
-    min-width: 64px;
+QPushButton#SwitchBtn {
+    background-color: #0a0a0a;
+    border: 1px solid #1f1f1f;
+    border-radius: 3px;
+    color: #666666;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 8px;
 }
-QPushButton#TogglePill:hover {
-    background-color: #202029;
-    border-color: #3a3a48;
-    color: #e4e4e7;
+QPushButton#SwitchBtn:hover {
+    border-color: #333333;
+    color: #aaaaaa;
 }
-QPushButton#TogglePill:checked {
-    background-color: rgba(34, 197, 94, 0.16);
-    border: 1px solid #22c55e;
-    color: #4ade80;
-}
-QPushButton#TogglePill:checked:hover {
-    background-color: rgba(34, 197, 94, 0.24);
+QPushButton#SwitchBtn:checked {
+    background-color: #ededed;
+    border-color: #ededed;
+    color: #050505;
 }
 
-QPushButton#ModeBtn {
-    background-color: #09090b;
-    border: 1px solid #23232c;
-    border-radius: 7px;
-    color: #a1a1aa;
+QPushButton#SegBtn {
+    background-color: #0a0a0a;
+    border: 1px solid #1f1f1f;
+    border-radius: 3px;
+    color: #666666;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+}
+QPushButton#SegBtn:hover {
+    border-color: #333333;
+    color: #bbbbbb;
+}
+QPushButton#SegBtn:checked {
+    background-color: #ededed;
+    border-color: #ededed;
+    color: #050505;
+}
+
+QPushButton#OvlBtn {
+    background-color: #0a0a0a;
+    border: 1px solid #1d1d1d;
+    border-radius: 3px;
+    color: #555555;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 4px;
+}
+QPushButton#OvlBtn:hover {
+    border-color: #303030;
+    color: #999999;
+}
+QPushButton#OvlBtn:checked {
+    background-color: #ededed;
+    border-color: #ededed;
+    color: #050505;
+}
+
+QPushButton#BindBtn {
+    background-color: #0a0a0a;
+    border: 1px solid #1f1f1f;
+    border-radius: 3px;
+    color: #d4d4d4;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 10.5px;
+    padding: 2px 4px;
+}
+QPushButton#BindBtn:hover {
+    background-color: #141414;
+    border-color: #333333;
+    color: #ffffff;
+}
+QPushButton#BindBtn[unbound="true"] {
+    color: #444444;
+}
+QPushButton#BindBtn[capturing="true"] {
+    background-color: #1a1a1a;
+    border-color: #ededed;
+    color: #ffffff;
+}
+
+QFrame#ModeRow {
+    background-color: #090909;
+    border: 1px solid #161616;
+    border-radius: 3px;
+}
+QFrame#ModeRow[active="true"] {
+    border-color: #333333;
+    background-color: #0e0e0e;
+}
+
+QLabel#ModeName {
+    color: #e5e5e5;
     font-size: 12px;
     font-weight: 600;
-    padding: 8px 6px;
-}
-QPushButton#ModeBtn:hover {
-    background-color: #17171d;
-    color: #e4e4e7;
-}
-QPushButton#ModeBtn:checked {
-    background-color: #f4f4f5;
-    border-color: #f4f4f5;
-    color: #09090b;
 }
 
-QLabel#Keycap {
-    background-color: #09090b;
-    border: 1px solid #2d2d38;
-    border-bottom: 2px solid #2d2d38;
-    border-radius: 7px;
-    color: #f4f4f5;
-    font-family: "Cascadia Mono", "Consolas", monospace;
-    font-size: 13px;
-    font-weight: 700;
-    padding: 5px 14px;
-}
-
-QPushButton#PrimaryBtn {
-    background-color: #1d1d26;
-    border: 1px solid #2f2f3c;
-    border-radius: 7px;
-    color: #f4f4f5;
-    font-size: 12px;
-    font-weight: 600;
-    padding: 7px 16px;
-}
-QPushButton#PrimaryBtn:hover {
-    background-color: #272733;
-    border-color: #424252;
-}
-QPushButton#PrimaryBtn[capturing="true"] {
-    background-color: rgba(239, 68, 68, 0.16);
-    border-color: #ef4444;
-    color: #fca5a5;
-}
-
-QListWidget#AppList {
-    background-color: #09090b;
-    border: 1px solid #202028;
-    border-radius: 7px;
+QListWidget#ProcTable {
+    background-color: #080808;
+    border: 1px solid #191919;
+    border-radius: 3px;
     outline: none;
-    padding: 4px;
+    padding: 2px;
+    font-size: 11.5px;
 }
-QListWidget#AppList::item {
-    padding: 5px 8px;
-    border-radius: 5px;
-    color: #d4d4d8;
-    min-height: 24px;
+QListWidget#ProcTable::item {
+    padding: 1px 6px;
+    margin: 0px;
+    border-radius: 2px;
+    color: #bcbcbc;
 }
-QListWidget#AppList::item:hover {
-    background-color: #16161d;
+QListWidget#ProcTable::item:hover {
+    background-color: #121212;
+    color: #f0f0f0;
 }
-QListWidget#AppList::item:selected {
+QListWidget#ProcTable::item:selected {
     background-color: transparent;
-    color: #f4f4f5;
+    color: #bcbcbc;
 }
-QListWidget#AppList::indicator {
-    width: 15px;
-    height: 15px;
-    border-radius: 4px;
-    border: 1px solid #3f3f4c;
-    background-color: #111115;
-    margin-right: 8px;
+QListWidget#ProcTable::indicator {
+    width: 11px;
+    height: 11px;
+    border-radius: 2px;
+    border: 1px solid #363636;
+    background-color: #080808;
+    margin-right: 6px;
 }
-QListWidget#AppList::indicator:hover {
-    border-color: #71717a;
+QListWidget#ProcTable::indicator:hover {
+    border-color: #666666;
 }
-QListWidget#AppList::indicator:checked {
-    background-color: #22c55e;
-    border-color: #22c55e;
+QListWidget#ProcTable::indicator:checked {
+    background-color: #ededed;
+    border-color: #ededed;
 }
 
 QScrollBar:vertical {
-    background: transparent;
-    width: 7px;
-    margin: 3px 0px 3px 0px;
+    background: #080808;
+    width: 6px;
+    margin: 0px;
 }
 QScrollBar::handle:vertical {
-    background: #292933;
-    border-radius: 3px;
+    background: #242424;
     min-height: 24px;
+    border-radius: 0px;
 }
 QScrollBar::handle:vertical:hover {
-    background: #3f3f4e;
+    background: #383838;
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
@@ -382,82 +380,69 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     height: 0px;
 }
 
-QLabel#AdminWarn {
-    color: #fca5a5;
-    background-color: rgba(239, 68, 68, 0.10);
-    border: 1px solid rgba(239, 68, 68, 0.28);
-    border-radius: 7px;
-    font-size: 12px;
-    padding: 7px 10px;
-}
-
 QMessageBox {
-    background-color: #111115;
+    background-color: #0a0a0a;
 }
 QMessageBox QLabel {
-    color: #e4e4e7;
+    color: #e5e5e5;
 }
 QMessageBox QPushButton {
-    background-color: #1d1d26;
-    border: 1px solid #2f2f3c;
-    border-radius: 6px;
-    color: #f4f4f5;
-    padding: 5px 16px;
-    min-width: 70px;
+    background-color: #141414;
+    border: 1px solid #2a2a2a;
+    border-radius: 3px;
+    color: #ededed;
+    padding: 4px 14px;
+    min-width: 64px;
 }
 QMessageBox QPushButton:hover {
-    background-color: #272733;
+    background-color: #1f1f1f;
 }
 """
 
-OVERLAY_QSS = """
-QFrame#OverlayPill {
-    background-color: rgba(9, 9, 11, 238);
-    border: 1px solid #282832;
-    border-radius: 9px;
-}
-QFrame#OverlayPill[state="cut"] {
-    border: 1px solid rgba(239, 68, 68, 0.65);
-}
-QFrame#OverlayPill[state="buffer"] {
-    border: 1px solid rgba(245, 158, 11, 0.70);
-}
-QLabel#OverlayDot {
+OVERLAY_QSS_TMPL = """
+QFrame#OverlayBox {{
+    background-color: rgba(5, 5, 5, 240);
+    border: 1px solid #222222;
     border-radius: 4px;
-    background-color: #22c55e;
-}
-QLabel#OverlayDot[state="cut"] {
-    background-color: #ef4444;
-}
-QLabel#OverlayDot[state="buffer"] {
-    background-color: #f59e0b;
-}
-QLabel#OverlayState {
-    color: #22c55e;
-    font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
-    font-size: 13px;
+}}
+QLabel#OvlMode {{
+    color: #999999;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: {font_px}px;
     font-weight: 700;
-    letter-spacing: 0.6px;
-}
-QLabel#OverlayState[state="cut"] {
-    color: #ef4444;
-}
-QLabel#OverlayState[state="buffer"] {
-    color: #f59e0b;
-}
-QLabel#OverlaySep {
-    color: #2e2e3a;
-    font-size: 13px;
-}
-QLabel#OverlayTimer {
-    color: #7c7c87;
-    font-family: "Cascadia Mono", "Consolas", monospace;
-    font-size: 13px;
+}}
+QLabel#OvlMode[active="true"] {{
+    color: #f5f5f5;
+}}
+QLabel#OvlState {{
+    color: #555555;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: {font_px}px;
     font-weight: 600;
-}
-QLabel#OverlayTimer[active="true"] {
-    color: #f4f4f5;
-}
+}}
+QLabel#OvlState[state="cut"] {{
+    color: #ef4444;
+}}
+QLabel#OvlState[state="buffer"] {{
+    color: #f59e0b;
+}}
+QLabel#OvlState[state="wait"] {{
+    color: #888888;
+}}
+QLabel#OvlState[state="delay"] {{
+    color: #38bdf8;
+}}
+QLabel#OvlState[state="loss"] {{
+    color: #f97316;
+}}
+QLabel#OvlTimer {{
+    color: #555555;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: {font_px}px;
+}}
+QLabel#OvlTimer[active="true"] {{
+    color: #dddddd;
+}}
 """
 
 
@@ -499,7 +484,6 @@ def _vk_to_key_name(vk: int) -> str:
 
 
 def _resolve_keyboard_hotkey(hk: dict):
-    """Returns (normalized_name, tuple_of_vks, frozenset_of_scan_codes)."""
     user32 = ctypes.windll.user32
     raw = str(hk.get("value") or "")
     norm = raw.strip().lower()
@@ -552,13 +536,46 @@ def _resolve_keyboard_hotkey(hk: dict):
     return norm, tuple(vks), frozenset(scans)
 
 
+def _same_hotkey(a: dict | None, b: dict | None) -> bool:
+    if not a or not b:
+        return False
+    if a.get("type") != b.get("type"):
+        return False
+    return str(a.get("value", "")).lower() == str(b.get("value", "")).lower()
+
+
+def _hotkey_text(hk: dict | None) -> str:
+    if not hk or not hk.get("value"):
+        return "--"
+    if hk.get("type") == "keyboard":
+        return str(hk["value"]).upper()
+    return MOUSE_NAMES.get(hk["value"], str(hk["value"]).upper())
+
+
 def _repolish(widget: QWidget):
     widget.style().unpolish(widget)
     widget.style().polish(widget)
 
 
+def _clamp_to_screens(x: int, y: int, w: int = 120, h: int = 40) -> tuple[int, int]:
+    try:
+        screens = QApplication.screens()
+        if screens:
+            for s in screens:
+                g = s.availableGeometry()
+                if g.contains(x + 20, y + 20):
+                    return x, y
+            g = QApplication.primaryScreen().availableGeometry()
+            cx = max(g.left(), min(x, g.right() - min(w, g.width())))
+            cy = max(g.top(), min(y, g.bottom() - min(h, g.height())))
+            return cx, cy
+    except Exception:
+        pass
+    return x, y
+
+
 class _ProcessList(QListWidget):
-    """QListWidget where clicking anywhere on a row toggles its checkbox."""
+    """Compact Task-Manager-style process list where row clicks toggle selection."""
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -567,79 +584,135 @@ class _ProcessList(QListWidget):
             if (
                 item is not None
                 and (item.flags() & Qt.ItemIsUserCheckable)
-                and pos.x() > 30
+                and pos.x() > 22
             ):
-                new_state = (
+                item.setCheckState(
                     Qt.Unchecked
                     if item.checkState() == Qt.Checked
                     else Qt.Checked
                 )
-                item.setCheckState(new_state)
                 event.accept()
                 return
         super().mousePressEvent(event)
 
 
+class _BindButton(QPushButton):
+    """Hotkey slot button supporting left-click to bind and right-click to clear."""
+
+    def __init__(self, on_bind, on_clear):
+        super().__init__()
+        self._on_bind = on_bind
+        self._on_clear = on_clear
+        self.setObjectName("BindBtn")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(68, 24)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton:
+            self._on_clear()
+            event.accept()
+            return
+        if event.button() == Qt.LeftButton:
+            self._on_bind()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class TitleBar(QFrame):
-    """Custom frameless title bar with live status pill, drag, minimize and close."""
+    """Minimal flush pure-black title bar."""
 
     def __init__(self, parent: QWidget):
         super().__init__(parent)
         self.setObjectName("TitleBar")
-        self.setFixedHeight(44)
+        self.setFixedHeight(34)
         self._drag_offset: QPoint | None = None
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(16, 0, 8, 0)
-        layout.setSpacing(10)
+        layout.setContentsMargins(12, 0, 0, 0)
+        layout.setSpacing(8)
 
         self.dot = QLabel()
-        self.dot.setFixedSize(8, 8)
-        self.dot.setStyleSheet("background-color: #22c55e; border-radius: 4px;")
+        self.dot.setFixedSize(6, 6)
+        self.dot.setStyleSheet("background-color: #22c55e; border-radius: 3px;")
         layout.addWidget(self.dot)
 
-        title = QLabel("NETCUTTER")
-        title.setObjectName("TitleText")
+        title = QLabel("NetCutter")
+        title.setObjectName("AppTitle")
         layout.addWidget(title)
 
-        self.status_pill = QLabel("CONNECTED")
-        self.status_pill.setObjectName("StatusPill")
-        self.status_pill.setProperty("state", "connected")
-        self.status_pill.setFixedHeight(22)
-        layout.addWidget(self.status_pill, 0, Qt.AlignVCenter)
+        self.status_lbl = QLabel("IDLE")
+        self.status_lbl.setObjectName("HeaderStatus")
+        self.status_lbl.setProperty("state", "idle")
+        layout.addWidget(self.status_lbl)
 
         layout.addStretch(1)
 
         min_btn = QPushButton("—")
         min_btn.setObjectName("WinBtn")
-        min_btn.setFixedSize(32, 28)
-        min_btn.setCursor(Qt.PointingHandCursor)
-        min_btn.setToolTip("Minimize")
+        min_btn.setFixedSize(38, 34)
         min_btn.clicked.connect(parent.showMinimized)
         layout.addWidget(min_btn)
 
         close_btn = QPushButton("✕")
         close_btn.setObjectName("WinCloseBtn")
-        close_btn.setFixedSize(32, 28)
-        close_btn.setCursor(Qt.PointingHandCursor)
-        close_btn.setToolTip("Close")
+        close_btn.setFixedSize(38, 34)
         close_btn.clicked.connect(parent.close)
         layout.addWidget(close_btn)
 
-    def set_status(self, connected: bool, buffering: bool = False):
-        if connected:
-            self.dot.setStyleSheet("background-color: #22c55e; border-radius: 4px;")
-            self.status_pill.setText("CONNECTED")
-            self.status_pill.setProperty("state", "connected")
-        elif buffering:
-            self.dot.setStyleSheet("background-color: #f59e0b; border-radius: 4px;")
-            self.status_pill.setText("HOLDING PKTS")
-            self.status_pill.setProperty("state", "buffer")
+    def set_status(self, out_spec: dict, in_spec: dict):
+        def _dir_tag(name: str, s: dict, dkey: str):
+            bits = []
+            if s["cut"]:
+                bits.append(
+                    f"BUF {net.buffered_count(dkey)}p" if s["buffer"] else "CUT"
+                )
+            if s["delay_ms"] > 0:
+                bits.append(f"{s['delay_ms']}ms")
+            if s["loss_pct"] > 0:
+                bits.append(f"{s['loss_pct']:g}%")
+            return f"{name}:{'+'.join(bits)}" if bits else ""
+
+        if out_spec == in_spec:
+            tag = _dir_tag("", out_spec, "both").lstrip(":")
+            text = tag or "IDLE"
         else:
-            self.dot.setStyleSheet("background-color: #ef4444; border-radius: 4px;")
-            self.status_pill.setText("CUT")
-            self.status_pill.setProperty("state", "cut")
-        _repolish(self.status_pill)
+            parts = [
+                p
+                for p in (
+                    _dir_tag("OUT", out_spec, "out"),
+                    _dir_tag("IN", in_spec, "in"),
+                )
+                if p
+            ]
+            text = " · ".join(parts) if parts else "IDLE"
+
+        any_cut = out_spec["cut"] or in_spec["cut"]
+        any_buf = (out_spec["cut"] and out_spec["buffer"]) or (
+            in_spec["cut"] and in_spec["buffer"]
+        )
+        any_shape = (
+            out_spec["delay_ms"] > 0
+            or in_spec["delay_ms"] > 0
+            or out_spec["loss_pct"] > 0
+            or in_spec["loss_pct"] > 0
+        )
+
+        if not any_cut and not any_shape:
+            col, st = "#22c55e", "idle"
+        elif any_buf:
+            col, st = "#f59e0b", "buffer"
+        elif any_cut:
+            col, st = "#ef4444", "cut"
+        else:
+            col, st = "#38bdf8", "shape"
+
+        self.dot.setStyleSheet(f"background-color: {col}; border-radius: 3px;")
+        if self.status_lbl.text() != text:
+            self.status_lbl.setText(text)
+        if self.status_lbl.property("state") != st:
+            self.status_lbl.setProperty("state", st)
+            _repolish(self.status_lbl)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -659,14 +732,17 @@ class TitleBar(QFrame):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        was_dragging = self._drag_offset is not None
         self._drag_offset = None
         super().mouseReleaseEvent(event)
+        if was_dragging and hasattr(self.window(), "_save_config"):
+            self.window()._save_config()
 
 
 class Overlay(QWidget):
-    """Always-on-top, draggable, non-focus-stealing status badge."""
+    """Always-on-top, non-activating multi-row overlay with exact auto-sizing."""
 
-    def __init__(self):
+    def __init__(self, on_moved=None):
         super().__init__(
             None,
             Qt.FramelessWindowHint
@@ -676,67 +752,147 @@ class Overlay(QWidget):
         )
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setStyleSheet(OVERLAY_QSS)
+        self._on_moved = on_moved
+        self._scale = 1.0
+        self._dot_size = 6
+        self._locked = False
 
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(2, 2, 2, 2)
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(1, 1, 1, 1)
+        # SetFixedSize guarantees exact growth AND shrinkage on scale/row changes.
+        self._outer.setSizeConstraint(QLayout.SetFixedSize)
 
-        self._pill = QFrame()
-        self._pill.setObjectName("OverlayPill")
-        self._pill.setProperty("state", "off")
-        outer.addWidget(self._pill)
+        self._box = QFrame()
+        self._box.setObjectName("OverlayBox")
+        self._outer.addWidget(self._box)
 
-        row = QHBoxLayout(self._pill)
-        row.setContentsMargins(12, 8, 12, 8)
-        row.setSpacing(8)
+        self._box_layout = QVBoxLayout(self._box)
+        self._box_layout.setContentsMargins(10, 6, 10, 6)
+        self._box_layout.setSpacing(4)
+        self._box_layout.setSizeConstraint(QLayout.SetFixedSize)
 
-        self._dot = QLabel()
-        self._dot.setObjectName("OverlayDot")
-        self._dot.setFixedSize(8, 8)
-        self._dot.setProperty("state", "off")
-        row.addWidget(self._dot)
+        self._rows: dict[str, dict] = {}
+        for m in MODES:
+            row_w = QWidget()
+            rl = QHBoxLayout(row_w)
+            rl.setContentsMargins(0, 1, 0, 1)
+            rl.setSpacing(8)
 
-        self._state_lbl = QLabel("CUT: OFF")
-        self._state_lbl.setObjectName("OverlayState")
-        self._state_lbl.setProperty("state", "off")
-        row.addWidget(self._state_lbl)
+            dot = QLabel()
+            dot.setFixedSize(6, 6)
+            dot.setStyleSheet("background-color: #3a3a3a; border-radius: 3px;")
+            rl.addWidget(dot)
 
-        sep = QLabel("|")
-        sep.setObjectName("OverlaySep")
-        row.addWidget(sep)
+            name_lbl = QLabel(MODE_LABELS[m].upper().ljust(6))
+            name_lbl.setObjectName("OvlMode")
+            name_lbl.setProperty("active", False)
+            rl.addWidget(name_lbl)
 
-        self._timer_lbl = QLabel("0.0s")
-        self._timer_lbl.setObjectName("OverlayTimer")
-        self._timer_lbl.setProperty("active", False)
-        self._timer_lbl.setMinimumWidth(44)
-        row.addWidget(self._timer_lbl)
+            state_lbl = QLabel("OFF")
+            state_lbl.setObjectName("OvlState")
+            state_lbl.setProperty("state", "off")
+            state_lbl.setMinimumWidth(82)
+            rl.addWidget(state_lbl)
+
+            timer_lbl = QLabel("0.0s")
+            timer_lbl.setObjectName("OvlTimer")
+            timer_lbl.setProperty("active", False)
+            timer_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            timer_lbl.setMinimumWidth(42)
+            rl.addWidget(timer_lbl)
+
+            self._box_layout.addWidget(row_w)
+            self._rows[m] = {
+                "widget": row_w,
+                "layout": rl,
+                "dot": dot,
+                "name": name_lbl,
+                "state": state_lbl,
+                "timer": timer_lbl,
+            }
 
         self._drag_offset: QPoint | None = None
-        self._start_time = 0.0
-        self._buffering = False
-        self._is_active = False
-        self._timer = QTimer(self)
-        self._timer.setInterval(TIMER_TICK_MS)
-        self._timer.timeout.connect(self._on_tick)
+        self.set_scale(1.0)
+        self.move(36, 36)
 
-        self.move(40, 40)
+    def _refit(self):
+        for r in self._rows.values():
+            for key in ("name", "state", "timer"):
+                lbl = r[key]
+                lbl.ensurePolished()
+                lbl.updateGeometry()
+            r["layout"].invalidate()
+            r["widget"].updateGeometry()
+        self._box_layout.invalidate()
+        self._box.updateGeometry()
+        self._outer.invalidate()
+        self._outer.activate()
         self.adjustSize()
+
+    def set_scale(self, scale: float):
+        scale = max(0.7, min(2.0, round(float(scale), 2)))
+        self._scale = scale
+        font_px = max(8, round(11 * scale))
+        self._dot_size = max(4, round(6 * scale))
+        dot_r = self._dot_size // 2
+        pad_x = max(6, round(10 * scale))
+        pad_y = max(3, round(6 * scale))
+        row_gap = max(2, round(4 * scale))
+        col_gap = max(4, round(8 * scale))
+
+        self.setStyleSheet(OVERLAY_QSS_TMPL.format(font_px=font_px))
+        self._box_layout.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
+        self._box_layout.setSpacing(row_gap)
+
+        for r in self._rows.values():
+            r["layout"].setSpacing(col_gap)
+            r["dot"].setFixedSize(self._dot_size, self._dot_size)
+            r["state"].setMinimumWidth(max(56, round(82 * scale)))
+            r["timer"].setMinimumWidth(max(30, round(42 * scale)))
+            cur_style = r["dot"].styleSheet()
+            if "background-color:" in cur_style:
+                col = cur_style.split("background-color:")[1].split(";")[0].strip()
+                r["dot"].setStyleSheet(
+                    f"background-color: {col}; border-radius: {dot_r}px;"
+                )
+
+        self._refit()
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._prevent_activation()
+        self._apply_win32_styles()
+        self._refit()
 
-    def _prevent_activation(self):
+    def set_click_through(self, locked: bool):
+        self._locked = bool(locked)
+        self._apply_win32_styles()
+
+    def _apply_win32_styles(self):
         try:
             hwnd = int(self.winId())
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            ctypes.windll.user32.SetWindowLongW(
-                hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+            user32 = ctypes.windll.user32
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            style |= WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED
+            if self._locked:
+                style |= WS_EX_TRANSPARENT
+            else:
+                style &= ~WS_EX_TRANSPARENT
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+            user32.SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
             )
         except Exception:
             pass
 
     def mousePressEvent(self, event):
+        if self._locked:
+            return
         if event.button() == Qt.LeftButton:
             self._drag_offset = (
                 event.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -746,6 +902,8 @@ class Overlay(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self._locked:
+            return
         if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             event.accept()
@@ -753,56 +911,68 @@ class Overlay(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._locked:
+            self._drag_offset = None
+            return
+        was_dragging = self._drag_offset is not None
         self._drag_offset = None
         super().mouseReleaseEvent(event)
+        if was_dragging and self._on_moved is not None:
+            self._on_moved()
 
-    def _start_timer(self):
-        self._start_time = time.monotonic()
-        self._timer_lbl.setText("0.0s")
-        self._timer_lbl.setProperty("active", True)
-        _repolish(self._timer_lbl)
-        self._timer.start()
+    def sync(
+        self,
+        enabled: dict[str, bool],
+        row_info: dict[str, tuple[str, str, str]],
+        start_times: dict[str, float],
+    ):
+        any_visible = False
+        layout_dirty = False
+        now = time.monotonic()
 
-    def _stop_timer(self):
-        self._timer.stop()
-        self._timer_lbl.setProperty("active", False)
-        _repolish(self._timer_lbl)
+        for m in MODES:
+            vis = bool(enabled.get(m, False))
+            r = self._rows[m]
+            if r["widget"].isVisibleTo(self._box) != vis:
+                r["widget"].setVisible(vis)
+                layout_dirty = True
+            if not vis:
+                continue
+            any_visible = True
 
-    def _on_tick(self):
-        elapsed = time.monotonic() - self._start_time
-        self._timer_lbl.setText(f"{elapsed:.1f}s")
-        if self._is_active and self._buffering:
-            cnt = net.buffered_count()
-            txt = f"HOLD: {cnt} pkts"
-            if self._state_lbl.text() != txt:
-                self._state_lbl.setText(txt)
-                self.adjustSize()
+            st_prop, st_txt, dot_col = row_info[m]
+            is_active = st_prop != "off"
 
-    def set_status(self, connected: bool, buffering: bool = False):
-        self._buffering = buffering
-        self._is_active = not connected
-        if connected:
-            state = "off"
-            label = "HOLD: OFF" if buffering else "CUT: OFF"
-        elif buffering:
-            state = "buffer"
-            label = f"HOLD: {net.buffered_count()} pkts"
+            r["dot"].setStyleSheet(
+                f"background-color: {dot_col}; border-radius: {self._dot_size // 2}px;"
+            )
+            if r["state"].text() != st_txt:
+                r["state"].setText(st_txt)
+            if r["state"].property("state") != st_prop:
+                r["state"].setProperty("state", st_prop)
+                _repolish(r["state"])
+
+            if r["name"].property("active") != is_active:
+                r["name"].setProperty("active", is_active)
+                _repolish(r["name"])
+
+            if r["timer"].property("active") != is_active:
+                r["timer"].setProperty("active", is_active)
+                _repolish(r["timer"])
+
+            if is_active and m in start_times:
+                elapsed = max(0.0, now - start_times[m])
+                r["timer"].setText(f"{elapsed:.1f}s")
+
+        if any_visible:
+            if layout_dirty:
+                self._refit()
+            if not self.isVisible():
+                self.show()
+                self._refit()
         else:
-            state = "cut"
-            label = "CUT: ON"
-
-        self._pill.setProperty("state", state)
-        self._dot.setProperty("state", state)
-        self._state_lbl.setProperty("state", state)
-        self._state_lbl.setText(label)
-        for w in (self._pill, self._dot, self._state_lbl):
-            _repolish(w)
-
-        if not connected:
-            self._start_timer()
-        else:
-            self._stop_timer()
-        self.adjustSize()
+            if self.isVisible():
+                self.hide()
 
 
 class App(QWidget):
@@ -812,54 +982,86 @@ class App(QWidget):
             Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinimizeButtonHint,
         )
         self.setWindowTitle("NetCutter")
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.resize(500, 720)
-        self.setMinimumSize(440, 610)
+        self.resize(630, 720)
+        self.setMinimumSize(590, 580)
 
-        self._mode_val = "toggle"
+        # hotkeys[mode][dir] -> dict | None
+        self.hotkeys: dict[str, dict[str, dict | None]] = {
+            m: {d: None for d in DIRS} for m in MODES
+        }
+        self.hotkeys["toggle"]["both"] = {"type": "keyboard", "value": "f8"}
+        self.overlays: dict[str, bool] = {m: (m == "toggle") for m in MODES}
         self.buffer_packets = False
-        self.hotkey = {"type": "keyboard", "value": "f8"}
+        self.protocol = "all"
+        self.overlay_scale = 1.0
+        self.overlay_locked = False
+        self._overlay_pos: list[int] | None = None
+        self._window_geometry: list[int] | None = None
         self._duration_str = "5.0"
         self._cycle_on_str = "3000"
         self._cycle_off_str = "2000"
+        self._delay_ms_str = "150"
+        self._loss_pct_str = "25"
 
-        self.is_cut = False
-        self.capturing = False
-        self._key_held = False
-        self._last_press_time = 0.0
+        # Independent runtime states per (mode, direction)
+        self._slot_active: dict[tuple[str, str], bool] = {
+            (m, d): False for m in MODES for d in DIRS
+        }
+        self._mode_start_time: dict[str, float] = {}
+        self._timed_gen: dict[str, int] = {d: 0 for d in DIRS}
+        self._cycle_state: dict[str, dict] = {
+            d: {"running": False, "cut": False, "stop": threading.Event()}
+            for d in DIRS
+        }
+
+        self._net_active = False
+        self._net_lock = threading.Lock()
         self._press_lock = threading.Lock()
-        self._ignore_until_release = False
+        self.capturing_slot: tuple[str, str] | None = None
         self._stop_poller = False
-        self._hk_name = ""
-        self._hk_vks = ()
-        self._hk_scan_codes = frozenset()
+        self._bind_gen = 0
+        self._bindings: dict[tuple[str, str], dict] = {}
         self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._closed = False
 
-        # Cycle mode state
-        self._cycle_running = False
-        self._cycle_thread = None
-        self._cycle_stop_event = threading.Event()
-
-        # path -> display name, and selected paths (multi-select)
         self._app_map: dict[str, str] = {}
         self.selected_paths: set[str] = set()
+        self.saved_apps: list[str] = []
         self._rendering_list = False
 
         self._load_config()
         self._build_ui()
 
-        self.overlay = Overlay()
-        self.overlay.set_status(True, self.buffer_packets)
-        self.overlay.show()
+        if self._window_geometry and len(self._window_geometry) == 4:
+            wx, wy, ww, wh = self._window_geometry
+            ww = max(self.minimumWidth(), ww)
+            wh = max(self.minimumHeight(), wh)
+            wx, wy = _clamp_to_screens(wx, wy, ww, wh)
+            self.resize(ww, wh)
+            self.move(wx, wy)
 
-        self._register_hotkey()
+        self.overlay = Overlay(on_moved=self._save_config)
+        self.overlay.set_scale(self.overlay_scale)
+        self.overlay.set_click_through(self.overlay_locked)
+        if self._overlay_pos and len(self._overlay_pos) == 2:
+            ox, oy = _clamp_to_screens(
+                int(self._overlay_pos[0]), int(self._overlay_pos[1])
+            )
+            self.overlay.move(ox, oy)
+        self._refresh_status_ui()
+
+        self._register_hotkeys()
         threading.Thread(target=self._poll_hotkey_loop, daemon=True).start()
 
         self._queue_timer = QTimer(self)
         self._queue_timer.setInterval(30)
         self._queue_timer.timeout.connect(self._drain_ui_queue)
         self._queue_timer.start()
+
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(TIMER_TICK_MS)
+        self._tick_timer.timeout.connect(self._on_ui_tick)
+        self._tick_timer.start()
 
         self._refresh_app_list()
 
@@ -876,7 +1078,24 @@ class App(QWidget):
             except Exception:
                 pass
 
+    def _on_ui_tick(self):
+        if self._net_active or any(c["running"] for c in self._cycle_state.values()):
+            self._refresh_status_ui()
+
     # ---------------- Saved settings ----------------
+    @staticmethod
+    def _valid_hk(hk) -> dict | None:
+        if (
+            isinstance(hk, dict)
+            and hk.get("type") in ("keyboard", "mouse")
+            and hk.get("value")
+            and not (hk.get("type") == "mouse" and hk.get("value") == "left")
+        ):
+            return {
+                k: hk[k] for k in ("type", "value", "vk", "scan_code") if k in hk
+            }
+        return None
+
     def _load_config(self):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -884,23 +1103,82 @@ class App(QWidget):
         except Exception:
             return
 
-        hk = data.get("hotkey")
-        if (
-            isinstance(hk, dict)
-            and hk.get("type") in ("keyboard", "mouse")
-            and hk.get("value")
-            and not (hk.get("type") == "mouse" and hk.get("value") == "left")
-        ):
-            self.hotkey = {
-                k: hk[k] for k in ("type", "value", "vk", "scan_code") if k in hk
-            }
+        if isinstance(data.get("hotkeys"), dict):
+            for m in MODES:
+                entry = data["hotkeys"].get(m)
+                if isinstance(entry, dict) and any(d in entry for d in DIRS):
+                    for d in DIRS:
+                        self.hotkeys[m][d] = self._valid_hk(entry.get(d))
+                else:
+                    # Migrate flat per-mode hotkey onto "both"
+                    self.hotkeys[m] = {
+                        "both": self._valid_hk(entry),
+                        "out": None,
+                        "in": None,
+                    }
+        elif "hotkey" in data:
+            legacy_mode = data.get("mode")
+            if legacy_mode not in MODES:
+                legacy_mode = "toggle"
+            for m in MODES:
+                self.hotkeys[m] = {d: None for d in DIRS}
+                self.overlays[m] = m == legacy_mode
+            self.hotkeys[legacy_mode]["both"] = self._valid_hk(data.get("hotkey"))
 
-        mode = data.get("mode")
-        if mode in MODE_INFO:
-            self._mode_val = mode
+        if isinstance(data.get("overlays"), dict):
+            for m in MODES:
+                if m in data["overlays"]:
+                    self.overlays[m] = bool(data["overlays"][m])
 
         if isinstance(data.get("buffer_packets"), bool):
             self.buffer_packets = data["buffer_packets"]
+
+        if data.get("protocol") in ("all", "udp", "tcp"):
+            self.protocol = data["protocol"]
+
+        if isinstance(data.get("overlay_scale"), (int, float)):
+            self.overlay_scale = max(
+                0.7, min(2.0, round(float(data["overlay_scale"]), 2))
+            )
+
+        if isinstance(data.get("overlay_locked"), bool):
+            self.overlay_locked = data["overlay_locked"]
+
+        ovl_pos = data.get("overlay_pos")
+        if (
+            isinstance(ovl_pos, list)
+            and len(ovl_pos) == 2
+            and all(isinstance(v, (int, float)) for v in ovl_pos)
+        ):
+            self._overlay_pos = [int(ovl_pos[0]), int(ovl_pos[1])]
+
+        win_geo = data.get("window_geometry")
+        if (
+            isinstance(win_geo, list)
+            and len(win_geo) == 4
+            and all(isinstance(v, (int, float)) for v in win_geo)
+        ):
+            self._window_geometry = [int(v) for v in win_geo]
+
+        saved_apps = data.get("saved_apps")
+        if isinstance(saved_apps, list):
+            seen = set()
+            for p in saved_apps:
+                if isinstance(p, str) and p.strip():
+                    np = os.path.normpath(p)
+                    if np not in seen:
+                        seen.add(np)
+                        self.saved_apps.append(np)
+                        self._app_map[np] = os.path.basename(np)
+                        self.selected_paths.add(np)
+
+        sel_paths = data.get("selected_paths")
+        if isinstance(sel_paths, list):
+            for p in sel_paths:
+                if isinstance(p, str) and p.strip():
+                    np = os.path.normpath(p)
+                    self._app_map.setdefault(np, os.path.basename(np))
+                    self.selected_paths.add(np)
 
         if "duration_s" in data:
             self._duration_str = str(data["duration_s"])
@@ -908,15 +1186,38 @@ class App(QWidget):
             self._cycle_on_str = str(data["cycle_on_ms"])
         if "cycle_off_ms" in data:
             self._cycle_off_str = str(data["cycle_off_ms"])
+        if "delay_ms" in data:
+            self._delay_ms_str = str(data["delay_ms"])
+        if "loss_pct" in data:
+            self._loss_pct_str = str(data["loss_pct"])
 
     def _save_config(self):
+        ovl_pos = (
+            [self.overlay.x(), self.overlay.y()]
+            if hasattr(self, "overlay")
+            else self._overlay_pos
+        )
+        win_geo = (
+            [self.x(), self.y(), self.width(), self.height()]
+            if self.isVisible()
+            else self._window_geometry
+        )
         data = {
-            "hotkey": self.hotkey,
-            "mode": self._mode_val,
+            "hotkeys": self.hotkeys,
+            "overlays": self.overlays,
+            "overlay_scale": self.overlay_scale,
+            "overlay_locked": self.overlay_locked,
+            "overlay_pos": ovl_pos,
+            "window_geometry": win_geo,
             "buffer_packets": self.buffer_packets,
+            "protocol": self.protocol,
+            "selected_paths": sorted(self.selected_paths),
+            "saved_apps": list(self.saved_apps),
             "duration_s": self._duration_str,
             "cycle_on_ms": self._cycle_on_str,
             "cycle_off_ms": self._cycle_off_str,
+            "delay_ms": self._delay_ms_str,
+            "loss_pct": self._loss_pct_str,
         }
         try:
             os.makedirs(CONFIG_DIR, exist_ok=True)
@@ -938,230 +1239,353 @@ class App(QWidget):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # Custom title bar
         self.title_bar = TitleBar(self)
         root_layout.addWidget(self.title_bar)
 
-        # Main body
         body = QWidget()
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(16, 14, 16, 8)
-        body_layout.setSpacing(12)
+        body_layout.setContentsMargins(14, 12, 14, 6)
+        body_layout.setSpacing(10)
         root_layout.addWidget(body, 1)
 
-        # ---- Card 1: Target Apps ----
-        app_card = QFrame()
-        app_card.setObjectName("Card")
-        app_layout = QVBoxLayout(app_card)
-        app_layout.setContentsMargins(14, 13, 14, 13)
-        app_layout.setSpacing(10)
-
-        app_hdr = QHBoxLayout()
-        app_hdr.setSpacing(8)
-        lbl = QLabel("TARGET APPLICATIONS")
-        lbl.setObjectName("SectionTitle")
-        app_hdr.addWidget(lbl)
-        app_hdr.addStretch(1)
-
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.setObjectName("GhostBtn")
-        refresh_btn.setCursor(Qt.PointingHandCursor)
-        refresh_btn.clicked.connect(self._refresh_app_list)
-        app_hdr.addWidget(refresh_btn)
-
-        browse_btn = QPushButton("Browse .exe")
-        browse_btn.setObjectName("GhostBtn")
-        browse_btn.setCursor(Qt.PointingHandCursor)
-        browse_btn.clicked.connect(self._browse_app)
-        app_hdr.addWidget(browse_btn)
-        app_layout.addLayout(app_hdr)
+        # ---- Top Section: Dense Process List ----
+        proc_toolbar = QHBoxLayout()
+        proc_toolbar.setSpacing(6)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search running applications...")
+        self.search_input.setPlaceholderText("Filter processes...")
         self.search_input.setClearButtonEnabled(True)
+        self.search_input.setFixedHeight(26)
         self.search_input.textChanged.connect(self._render_app_list)
-        app_layout.addWidget(self.search_input)
+        proc_toolbar.addWidget(self.search_input, 1)
+
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.setObjectName("FlatBtn")
+        refresh_btn.setFixedHeight(26)
+        refresh_btn.setCursor(Qt.PointingHandCursor)
+        refresh_btn.clicked.connect(self._refresh_app_list)
+        proc_toolbar.addWidget(refresh_btn)
+
+        browse_btn = QPushButton("Browse")
+        browse_btn.setObjectName("FlatBtn")
+        browse_btn.setFixedHeight(26)
+        browse_btn.setCursor(Qt.PointingHandCursor)
+        browse_btn.clicked.connect(self._browse_app)
+        proc_toolbar.addWidget(browse_btn)
+
+        body_layout.addLayout(proc_toolbar)
 
         self.app_list = _ProcessList()
-        self.app_list.setObjectName("AppList")
-        self.app_list.setMinimumHeight(120)
-        self.app_list.setSpacing(2)
+        self.app_list.setObjectName("ProcTable")
+        self.app_list.setUniformItemSizes(True)
+        self.app_list.setSpacing(0)
+        self.app_list.setMinimumHeight(175)
         self.app_list.itemChanged.connect(self._on_item_changed)
-        app_layout.addWidget(self.app_list, 1)
+        body_layout.addWidget(self.app_list, 1)
 
-        self.target_summary = QLabel("No application selected")
-        self.target_summary.setObjectName("TargetSummary")
-        self.target_summary.setProperty("empty", True)
-        self.target_summary.setWordWrap(False)
-        app_layout.addWidget(self.target_summary)
+        sel_row = QHBoxLayout()
+        sel_row.setContentsMargins(2, 0, 2, 0)
+        sel_row.setSpacing(6)
+        self.target_summary = QLabel("0 selected")
+        self.target_summary.setObjectName("SelectionInfo")
+        self.target_summary.setProperty("has_sel", False)
+        sel_row.addWidget(self.target_summary, 1)
 
-        body_layout.addWidget(app_card, 1)
-
-        # ---- Card 2: Packet Buffer (Queue & Flush) Toggle ----
-        buf_card = QFrame()
-        buf_card.setObjectName("Card")
-        buf_layout = QHBoxLayout(buf_card)
-        buf_layout.setContentsMargins(14, 12, 14, 12)
-        buf_layout.setSpacing(12)
-
-        buf_text_col = QVBoxLayout()
-        buf_text_col.setSpacing(3)
-        buf_title = QLabel("Packet Buffer (Queue & Send)")
-        buf_title.setObjectName("CardHeadline")
-        buf_text_col.addWidget(buf_title)
-
-        self.buf_desc = QLabel()
-        self.buf_desc.setObjectName("MutedText")
-        buf_text_col.addWidget(self.buf_desc)
-        buf_layout.addLayout(buf_text_col, 1)
-
-        self.buf_toggle_btn = QPushButton()
-        self.buf_toggle_btn.setObjectName("TogglePill")
-        self.buf_toggle_btn.setCheckable(True)
-        self.buf_toggle_btn.setChecked(self.buffer_packets)
-        self.buf_toggle_btn.setCursor(Qt.PointingHandCursor)
-        self.buf_toggle_btn.clicked.connect(self._on_buffer_toggled)
-        buf_layout.addWidget(self.buf_toggle_btn, 0, Qt.AlignVCenter)
-
-        body_layout.addWidget(buf_card)
-
-        # ---- Card 3: Mode & Contextual Timing ----
-        mode_card = QFrame()
-        mode_card.setObjectName("Card")
-        mode_layout = QVBoxLayout(mode_card)
-        mode_layout.setContentsMargins(14, 13, 14, 13)
-        mode_layout.setSpacing(10)
-
-        mode_hdr = QHBoxLayout()
-        m_lbl = QLabel("TRIGGER MODE")
-        m_lbl.setObjectName("SectionTitle")
-        mode_hdr.addWidget(m_lbl)
-        mode_hdr.addStretch(1)
-        self.mode_desc = QLabel(MODE_INFO[self._mode_val][1])
-        self.mode_desc.setObjectName("MutedText")
-        mode_hdr.addWidget(self.mode_desc)
-        mode_layout.addLayout(mode_hdr)
-
-        seg_row = QHBoxLayout()
-        seg_row.setSpacing(7)
-        self._mode_group = QButtonGroup(self)
-        self._mode_group.setExclusive(True)
-        self._mode_buttons: dict[str, QPushButton] = {}
-        for key, (title, _desc) in MODE_INFO.items():
-            btn = QPushButton(title)
-            btn.setObjectName("ModeBtn")
-            btn.setCheckable(True)
-            btn.setCursor(Qt.PointingHandCursor)
-            if key == self._mode_val:
-                btn.setChecked(True)
-            btn.clicked.connect(lambda _checked, m=key: self._on_mode_selected(m))
-            self._mode_group.addButton(btn)
-            self._mode_buttons[key] = btn
-            seg_row.addWidget(btn, 1)
-        mode_layout.addLayout(seg_row)
-
-        # Timed input row (only shown in Timed mode)
-        self.timed_row = QWidget()
-        timed_l = QHBoxLayout(self.timed_row)
-        timed_l.setContentsMargins(0, 2, 0, 0)
-        timed_l.setSpacing(8)
-        t_lbl = QLabel("Duration")
-        t_lbl.setObjectName("MutedText")
-        timed_l.addWidget(t_lbl)
-        self.duration_input = QLineEdit(self._duration_str)
-        self.duration_input.setObjectName("NumInput")
-        self.duration_input.setFixedWidth(90)
-        self.duration_input.textChanged.connect(self._on_timing_changed)
-        self.duration_input.editingFinished.connect(self._on_timing_committed)
-        timed_l.addWidget(self.duration_input)
-        sec_lbl = QLabel("seconds")
-        sec_lbl.setObjectName("MutedText")
-        timed_l.addWidget(sec_lbl)
-        timed_l.addStretch(1)
-        mode_layout.addWidget(self.timed_row)
-
-        # Cycle inputs row (only shown in Cycle mode)
-        self.cycle_row = QWidget()
-        cycle_l = QHBoxLayout(self.cycle_row)
-        cycle_l.setContentsMargins(0, 2, 0, 0)
-        cycle_l.setSpacing(8)
-        on_lbl = QLabel("On")
-        on_lbl.setObjectName("MutedText")
-        cycle_l.addWidget(on_lbl)
-        self.cycle_on_input = QLineEdit(self._cycle_on_str)
-        self.cycle_on_input.setObjectName("NumInput")
-        self.cycle_on_input.setFixedWidth(84)
-        self.cycle_on_input.textChanged.connect(self._on_timing_changed)
-        self.cycle_on_input.editingFinished.connect(self._on_timing_committed)
-        cycle_l.addWidget(self.cycle_on_input)
-        ms1 = QLabel("ms")
-        ms1.setObjectName("MutedText")
-        cycle_l.addWidget(ms1)
-
-        cycle_l.addSpacing(12)
-        off_lbl = QLabel("Off")
-        off_lbl.setObjectName("MutedText")
-        cycle_l.addWidget(off_lbl)
-        self.cycle_off_input = QLineEdit(self._cycle_off_str)
-        self.cycle_off_input.setObjectName("NumInput")
-        self.cycle_off_input.setFixedWidth(84)
-        self.cycle_off_input.textChanged.connect(self._on_timing_changed)
-        self.cycle_off_input.editingFinished.connect(self._on_timing_committed)
-        cycle_l.addWidget(self.cycle_off_input)
-        ms2 = QLabel("ms")
-        ms2.setObjectName("MutedText")
-        cycle_l.addWidget(ms2)
-        cycle_l.addStretch(1)
-        mode_layout.addWidget(self.cycle_row)
-
-        body_layout.addWidget(mode_card)
-
-        # ---- Card 4: Hotkey ----
-        hk_card = QFrame()
-        hk_card.setObjectName("Card")
-        hk_layout = QHBoxLayout(hk_card)
-        hk_layout.setContentsMargins(14, 11, 14, 11)
-        hk_layout.setSpacing(12)
-
-        hk_lbl = QLabel("HOTKEY")
-        hk_lbl.setObjectName("SectionTitle")
-        hk_layout.addWidget(hk_lbl)
-
-        self.hotkey_badge = QLabel(self._hotkey_display_text())
-        self.hotkey_badge.setObjectName("Keycap")
-        hk_layout.addWidget(self.hotkey_badge)
-
-        hk_layout.addStretch(1)
-
-        self.hotkey_btn = QPushButton("Change Hotkey")
-        self.hotkey_btn.setObjectName("PrimaryBtn")
-        self.hotkey_btn.setProperty("capturing", False)
-        self.hotkey_btn.setCursor(Qt.PointingHandCursor)
-        self.hotkey_btn.clicked.connect(self._capture_hotkey)
-        hk_layout.addWidget(self.hotkey_btn)
-
-        body_layout.addWidget(hk_card)
-
-        # Admin warning (shown only when not elevated)
         if not net.is_admin():
-            warn = QLabel(
-                "Not running as Administrator — firewall, packet buffer & hotkeys may fail."
-            )
-            warn.setObjectName("AdminWarn")
-            warn.setWordWrap(True)
-            body_layout.addWidget(warn)
+            adm_lbl = QLabel("● Not Admin")
+            adm_lbl.setStyleSheet("color: #ef4444; font-size: 11px;")
+            sel_row.addWidget(adm_lbl)
 
-        # Bottom-right resize grip for the frameless window
-        grip_row = QHBoxLayout()
-        grip_row.setContentsMargins(0, 0, 3, 3)
-        grip_row.addStretch(1)
+        self.save_apps_btn = QPushButton("Save")
+        self.save_apps_btn.setObjectName("FlatBtn")
+        self.save_apps_btn.setFixedHeight(22)
+        self.save_apps_btn.setCursor(Qt.PointingHandCursor)
+        self.save_apps_btn.setToolTip("Save selected apps for future sessions")
+        self.save_apps_btn.clicked.connect(self._save_selected_apps)
+        sel_row.addWidget(self.save_apps_btn)
+
+        self.del_apps_btn = QPushButton("Clear")
+        self.del_apps_btn.setObjectName("FlatBtn")
+        self.del_apps_btn.setFixedHeight(22)
+        self.del_apps_btn.setCursor(Qt.PointingHandCursor)
+        self.del_apps_btn.setToolTip("Clear selection and delete saved apps")
+        self.del_apps_btn.clicked.connect(self._clear_saved_apps)
+        sel_row.addWidget(self.del_apps_btn)
+
+        body_layout.addLayout(sel_row)
+
+        div1 = QFrame()
+        div1.setObjectName("Divider")
+        body_layout.addWidget(div1)
+
+        # ---- Control Strip: Protocol, Packet Buffer & Overlay Size/Lock ----
+        ctrl_row1 = QHBoxLayout()
+        ctrl_row1.setContentsMargins(2, 0, 2, 0)
+        ctrl_row1.setSpacing(6)
+
+        proto_lbl = QLabel("Protocol")
+        proto_lbl.setObjectName("ModeName")
+        ctrl_row1.addWidget(proto_lbl)
+        self._proto_btns: dict[str, QPushButton] = {}
+        for val, text in (("all", "All"), ("udp", "UDP"), ("tcp", "TCP")):
+            b = QPushButton(text)
+            b.setObjectName("SegBtn")
+            b.setCheckable(True)
+            b.setFixedHeight(22)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _c, v=val: self._set_protocol(v))
+            ctrl_row1.addWidget(b)
+            self._proto_btns[val] = b
+
+        ctrl_row1.addStretch(1)
+
+        buf_lbl = QLabel("Packet Buffer")
+        buf_lbl.setObjectName("ModeName")
+        ctrl_row1.addWidget(buf_lbl)
+        buf_hint = QLabel("Queue & burst")
+        buf_hint.setObjectName("Muted")
+        ctrl_row1.addWidget(buf_hint)
+
+        self.buf_btn = QPushButton()
+        self.buf_btn.setObjectName("SwitchBtn")
+        self.buf_btn.setCheckable(True)
+        self.buf_btn.setCursor(Qt.PointingHandCursor)
+        self.buf_btn.setFixedWidth(56)
+        self.buf_btn.setFixedHeight(22)
+        self.buf_btn.clicked.connect(self._on_buffer_toggled)
+        ctrl_row1.addWidget(self.buf_btn)
+
+        body_layout.addLayout(ctrl_row1)
+
+        ovl_row = QHBoxLayout()
+        ovl_row.setContentsMargins(2, 0, 2, 0)
+        ovl_row.setSpacing(6)
+
+        ovl_lbl = QLabel("Overlay")
+        ovl_lbl.setObjectName("ModeName")
+        ovl_row.addWidget(ovl_lbl)
+
+        ovl_hint = QLabel("Size & click-through lock")
+        ovl_hint.setObjectName("Muted")
+        ovl_row.addWidget(ovl_hint)
+
+        ovl_row.addStretch(1)
+
+        dec_btn = QPushButton("−")
+        dec_btn.setObjectName("FlatBtn")
+        dec_btn.setFixedSize(26, 22)
+        dec_btn.setCursor(Qt.PointingHandCursor)
+        dec_btn.clicked.connect(lambda: self._step_overlay_scale(-0.1))
+        ovl_row.addWidget(dec_btn)
+
+        self.ovl_scale_lbl = QLabel()
+        self.ovl_scale_lbl.setAlignment(Qt.AlignCenter)
+        self.ovl_scale_lbl.setFixedWidth(44)
+        self.ovl_scale_lbl.setStyleSheet(
+            'font-family: "Consolas", "Cascadia Mono", monospace; font-size: 11px; color: #d4d4d4;'
+        )
+        ovl_row.addWidget(self.ovl_scale_lbl)
+
+        inc_btn = QPushButton("+")
+        inc_btn.setObjectName("FlatBtn")
+        inc_btn.setFixedSize(26, 22)
+        inc_btn.setCursor(Qt.PointingHandCursor)
+        inc_btn.clicked.connect(lambda: self._step_overlay_scale(0.1))
+        ovl_row.addWidget(inc_btn)
+
+        ovl_row.addSpacing(4)
+        self.ovl_lock_btn = QPushButton()
+        self.ovl_lock_btn.setObjectName("SwitchBtn")
+        self.ovl_lock_btn.setCheckable(True)
+        self.ovl_lock_btn.setFixedSize(68, 22)
+        self.ovl_lock_btn.setCursor(Qt.PointingHandCursor)
+        self.ovl_lock_btn.setToolTip("Lock overlay (click-through in games)")
+        self.ovl_lock_btn.clicked.connect(self._on_overlay_lock_toggled)
+        ovl_row.addWidget(self.ovl_lock_btn)
+
+        body_layout.addLayout(ovl_row)
+
+        div2 = QFrame()
+        div2.setObjectName("Divider")
+        body_layout.addWidget(div2)
+
+        # ---- Bottom Section: All 6 Modes with BOTH / OUT / IN Hotkeys ----
+        hdr_grid = QGridLayout()
+        hdr_grid.setContentsMargins(10, 0, 8, 0)
+        hdr_grid.setHorizontalSpacing(6)
+
+        h_mode = QLabel("MODE")
+        h_mode.setObjectName("ColHeader")
+        h_mode.setFixedWidth(68)
+        hdr_grid.addWidget(h_mode, 0, 0)
+
+        h_cfg = QLabel("PARAMETERS")
+        h_cfg.setObjectName("ColHeader")
+        hdr_grid.addWidget(h_cfg, 0, 1)
+
+        h_ovl = QLabel("OVL")
+        h_ovl.setObjectName("ColHeader")
+        h_ovl.setFixedWidth(44)
+        h_ovl.setAlignment(Qt.AlignCenter)
+        hdr_grid.addWidget(h_ovl, 0, 2)
+
+        for idx, title in enumerate(("BOTH", "OUT", "IN"), start=3):
+            h = QLabel(title)
+            h.setObjectName("ColHeader")
+            h.setFixedWidth(68)
+            h.setAlignment(Qt.AlignCenter)
+            hdr_grid.addWidget(h, 0, idx)
+
+        hdr_grid.setColumnStretch(1, 1)
+        body_layout.addLayout(hdr_grid)
+
+        self._mode_ui: dict[str, dict] = {}
+        modes_col = QVBoxLayout()
+        modes_col.setSpacing(5)
+
+        for m in MODES:
+            row_frame = QFrame()
+            row_frame.setObjectName("ModeRow")
+            row_frame.setProperty("active", False)
+            row_frame.setFixedHeight(36)
+
+            rl = QHBoxLayout(row_frame)
+            rl.setContentsMargins(10, 0, 8, 0)
+            rl.setSpacing(6)
+
+            name_wrap = QWidget()
+            name_wrap.setFixedWidth(68)
+            nl = QHBoxLayout(name_wrap)
+            nl.setContentsMargins(0, 0, 0, 0)
+            nl.setSpacing(6)
+            dot = QLabel()
+            dot.setFixedSize(6, 6)
+            dot.setStyleSheet("background-color: #2c2c2c; border-radius: 3px;")
+            nl.addWidget(dot)
+            nm = QLabel(MODE_LABELS[m])
+            nm.setObjectName("ModeName")
+            nl.addWidget(nm)
+            nl.addStretch(1)
+            rl.addWidget(name_wrap)
+
+            param_wrap = QWidget()
+            pl = QHBoxLayout(param_wrap)
+            pl.setContentsMargins(0, 0, 0, 0)
+            pl.setSpacing(4)
+
+            if m == "hold":
+                lbl = QLabel("While held")
+                lbl.setObjectName("Muted")
+                pl.addWidget(lbl)
+            elif m == "toggle":
+                lbl = QLabel("Flip state")
+                lbl.setObjectName("Muted")
+                pl.addWidget(lbl)
+            elif m == "timed":
+                self.duration_input = QLineEdit(self._duration_str)
+                self.duration_input.setObjectName("NumInput")
+                self.duration_input.setFixedSize(52, 22)
+                self.duration_input.textChanged.connect(self._on_timing_changed)
+                self.duration_input.editingFinished.connect(self._on_timing_committed)
+                pl.addWidget(self.duration_input)
+                u = QLabel("s")
+                u.setObjectName("Muted")
+                pl.addWidget(u)
+            elif m == "cycle":
+                self.cycle_on_input = QLineEdit(self._cycle_on_str)
+                self.cycle_on_input.setObjectName("NumInput")
+                self.cycle_on_input.setFixedSize(50, 22)
+                self.cycle_on_input.textChanged.connect(self._on_timing_changed)
+                self.cycle_on_input.editingFinished.connect(self._on_timing_committed)
+                pl.addWidget(self.cycle_on_input)
+                sep = QLabel("/")
+                sep.setObjectName("Muted")
+                pl.addWidget(sep)
+                self.cycle_off_input = QLineEdit(self._cycle_off_str)
+                self.cycle_off_input.setObjectName("NumInput")
+                self.cycle_off_input.setFixedSize(50, 22)
+                self.cycle_off_input.textChanged.connect(self._on_timing_changed)
+                self.cycle_off_input.editingFinished.connect(self._on_timing_committed)
+                pl.addWidget(self.cycle_off_input)
+                u_ms = QLabel("ms")
+                u_ms.setObjectName("Muted")
+                pl.addWidget(u_ms)
+            elif m == "delay":
+                self.delay_input = QLineEdit(self._delay_ms_str)
+                self.delay_input.setObjectName("NumInput")
+                self.delay_input.setFixedSize(54, 22)
+                self.delay_input.textChanged.connect(self._on_timing_changed)
+                self.delay_input.editingFinished.connect(self._on_timing_committed)
+                pl.addWidget(self.delay_input)
+                u = QLabel("ms")
+                u.setObjectName("Muted")
+                pl.addWidget(u)
+            elif m == "loss":
+                self.loss_input = QLineEdit(self._loss_pct_str)
+                self.loss_input.setObjectName("NumInput")
+                self.loss_input.setFixedSize(54, 22)
+                self.loss_input.textChanged.connect(self._on_timing_changed)
+                self.loss_input.editingFinished.connect(self._on_timing_committed)
+                pl.addWidget(self.loss_input)
+                u = QLabel("%")
+                u.setObjectName("Muted")
+                pl.addWidget(u)
+
+            pl.addStretch(1)
+            rl.addWidget(param_wrap, 1)
+
+            ovl_btn = QPushButton("ON" if self.overlays[m] else "OFF")
+            ovl_btn.setObjectName("OvlBtn")
+            ovl_btn.setCheckable(True)
+            ovl_btn.setChecked(self.overlays[m])
+            ovl_btn.setCursor(Qt.PointingHandCursor)
+            ovl_btn.setFixedSize(44, 24)
+            ovl_btn.setToolTip(f"Show/hide {MODE_LABELS[m]} on overlay")
+            ovl_btn.clicked.connect(
+                lambda checked, mode=m: self._on_overlay_toggled(mode, checked)
+            )
+            rl.addWidget(ovl_btn)
+
+            hk_btns: dict[str, _BindButton] = {}
+            for d in DIRS:
+                btn = _BindButton(
+                    on_bind=lambda mode=m, dir_=d: self._capture_hotkey_for(mode, dir_),
+                    on_clear=lambda mode=m, dir_=d: self._clear_hotkey_for(mode, dir_),
+                )
+                btn.setToolTip(
+                    f"{MODE_LABELS[m]} ({d.upper()}) · Left-click: bind · Right-click or Esc: clear"
+                )
+                rl.addWidget(btn)
+                hk_btns[d] = btn
+
+            modes_col.addWidget(row_frame)
+            self._mode_ui[m] = {
+                "frame": row_frame,
+                "dot": dot,
+                "ovl_btn": ovl_btn,
+                "hk_btns": hk_btns,
+            }
+
+        body_layout.addLayout(modes_col)
+
+        foot_row = QHBoxLayout()
+        foot_row.setContentsMargins(14, 0, 2, 2)
+        foot_hint = QLabel(
+            "Click BOTH / OUT / IN slot to bind · Right-click or Esc to unbind"
+        )
+        foot_hint.setStyleSheet("color: #484848; font-size: 10.5px;")
+        foot_row.addWidget(foot_hint)
+        foot_row.addStretch(1)
         grip = QSizeGrip(self)
-        grip.setFixedSize(14, 14)
-        grip_row.addWidget(grip)
-        root_layout.addLayout(grip_row)
+        grip.setFixedSize(12, 12)
+        foot_row.addWidget(grip)
+        root_layout.addLayout(foot_row)
 
         self._sync_buffer_ui()
-        self._update_mode_visibility()
+        self._sync_proto_ui()
+        self._sync_overlay_scale_ui()
+        self._sync_overlay_lock_ui()
+        self._sync_hotkey_buttons()
         self._root.installEventFilter(self)
 
     def eventFilter(self, obj, event):
@@ -1171,45 +1595,101 @@ class App(QWidget):
                 focused.clearFocus()
         return super().eventFilter(obj, event)
 
-    def _sync_buffer_ui(self):
-        self.buf_toggle_btn.setChecked(self.buffer_packets)
-        self.buf_toggle_btn.setText("ON" if self.buffer_packets else "OFF")
-        if self.buffer_packets:
-            self.buf_desc.setText(
-                "Holds packets in memory and sends all on release"
-            )
-        else:
-            self.buf_desc.setText(
-                "Standard cut — drops packets while active"
-            )
+    def _sync_proto_ui(self):
+        for v, btn in self._proto_btns.items():
+            btn.setChecked(v == self.protocol)
 
-    def _on_buffer_toggled(self, checked: bool):
-        if self._cycle_running:
-            self._stop_cycle()
-        if self.is_cut:
-            self._restore()
-        self.buffer_packets = bool(checked)
-        self._sync_buffer_ui()
-        self.title_bar.set_status(not self.is_cut, self.buffer_packets)
+    def _set_protocol(self, val: str):
+        if val not in ("all", "udp", "tcp"):
+            return
+        self.protocol = val
+        self._sync_proto_ui()
+        self._save_config()
+        self._reconcile_network()
+
+    def _sync_buffer_ui(self):
+        self.buf_btn.setChecked(self.buffer_packets)
+        self.buf_btn.setText("ON" if self.buffer_packets else "OFF")
+
+    def _sync_overlay_scale_ui(self):
+        self.ovl_scale_lbl.setText(f"{round(self.overlay_scale * 100)}%")
+
+    def _step_overlay_scale(self, delta: float):
+        new_scale = max(0.7, min(2.0, round(self.overlay_scale + delta, 1)))
+        if new_scale == self.overlay_scale:
+            return
+        self.overlay_scale = new_scale
+        self._sync_overlay_scale_ui()
         if hasattr(self, "overlay"):
-            self.overlay.set_status(not self.is_cut, self.buffer_packets)
+            self.overlay.set_scale(self.overlay_scale)
         self._save_config()
 
-    def _update_mode_visibility(self):
-        self.timed_row.setVisible(self._mode_val == "timed")
-        self.cycle_row.setVisible(self._mode_val == "cycle")
-        self.mode_desc.setText(MODE_INFO[self._mode_val][1])
+    def _sync_overlay_lock_ui(self):
+        self.ovl_lock_btn.setChecked(self.overlay_locked)
+        self.ovl_lock_btn.setText("LOCKED" if self.overlay_locked else "LOCK")
+
+    def _on_overlay_lock_toggled(self, checked: bool):
+        self.overlay_locked = bool(checked)
+        self._sync_overlay_lock_ui()
+        if hasattr(self, "overlay"):
+            self.overlay.set_click_through(self.overlay_locked)
+        self._save_config()
+
+    def _sync_hotkey_buttons(self):
+        for m in MODES:
+            for d in DIRS:
+                btn = self._mode_ui[m]["hk_btns"][d]
+                if self.capturing_slot == (m, d):
+                    btn.setText("...")
+                    btn.setProperty("capturing", True)
+                    btn.setProperty("unbound", False)
+                else:
+                    hk = self.hotkeys[m][d]
+                    btn.setText(_hotkey_text(hk))
+                    btn.setProperty("capturing", False)
+                    btn.setProperty("unbound", hk is None)
+                _repolish(btn)
+
+    def _on_overlay_toggled(self, mode: str, checked: bool):
+        self.overlays[mode] = bool(checked)
+        btn = self._mode_ui[mode]["ovl_btn"]
+        btn.setChecked(self.overlays[mode])
+        btn.setText("ON" if self.overlays[mode] else "OFF")
+        self._save_config()
+        self._refresh_status_ui()
+
+    def _on_buffer_toggled(self, checked: bool):
+        self._reset_all_modes()
+        self.buffer_packets = bool(checked)
+        self._sync_buffer_ui()
+        self._save_config()
+        self._refresh_status_ui()
 
     def _on_timing_changed(self):
         self._duration_str = self.duration_input.text()
         self._cycle_on_str = self.cycle_on_input.text()
         self._cycle_off_str = self.cycle_off_input.text()
+        self._delay_ms_str = self.delay_input.text()
+        self._loss_pct_str = self.loss_input.text()
 
     def _on_timing_committed(self):
         self._on_timing_changed()
         self._save_config()
+        if any(self._slot_active[(m, d)] for m in ("delay", "loss") for d in DIRS):
+            self._reconcile_network()
 
-    # ---------------- Target application(s) ----------------
+    # ---------------- Process list & Saved Targets ----------------
+    def _save_selected_apps(self):
+        self.saved_apps = sorted(self.selected_paths)
+        self._save_config()
+        self._render_app_list()
+
+    def _clear_saved_apps(self):
+        self.saved_apps.clear()
+        self.selected_paths.clear()
+        self._save_config()
+        self._render_app_list()
+
     def _refresh_app_list(self):
         running = process_utils.list_running_apps()
         combined = {path: name for name, path in running}
@@ -1223,24 +1703,35 @@ class App(QWidget):
         self._rendering_list = True
         self.app_list.clear()
 
-        items = sorted(self._app_map.items(), key=lambda kv: kv[1].lower())
+        saved_set = set(self.saved_apps)
+        items = sorted(
+            self._app_map.items(),
+            key=lambda kv: (
+                0 if kv[0] in saved_set else (1 if kv[0] in self.selected_paths else 2),
+                kv[1].lower(),
+            ),
+        )
         if query:
             items = [(path, name) for path, name in items if query in name.lower()]
 
         if not items:
             empty = QListWidgetItem(
-                "No matching apps" if query else "No running apps found"
+                "No matching processes" if query else "No running processes"
             )
             empty.setFlags(Qt.NoItemFlags)
-            empty.setForeground(QColor("#7c7c87"))
+            empty.setSizeHint(QSize(0, 20))
+            empty.setForeground(QColor("#555555"))
             self.app_list.addItem(empty)
         else:
             for path, name in items:
-                item = QListWidgetItem(name)
+                label = f"{name}  ★" if path in saved_set else name
+                item = QListWidgetItem(label)
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
-                item.setCheckState(
-                    Qt.Checked if path in self.selected_paths else Qt.Unchecked
-                )
+                item.setSizeHint(QSize(0, 20))
+                checked = path in self.selected_paths
+                item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+                if checked:
+                    item.setForeground(QColor("#f5f5f5"))
                 item.setData(Qt.UserRole, path)
                 item.setToolTip(path)
                 self.app_list.addItem(item)
@@ -1254,25 +1745,29 @@ class App(QWidget):
         path = item.data(Qt.UserRole)
         if not path:
             return
-        if item.checkState() == Qt.Checked:
+        checked = item.checkState() == Qt.Checked
+        if checked:
             self.selected_paths.add(path)
+            item.setForeground(QColor("#f5f5f5"))
         else:
             self.selected_paths.discard(path)
+            item.setForeground(QColor("#bcbcbc"))
         self._update_target_summary()
+        self._save_config()
 
     def _browse_app(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select target application",
+            "Select target executable",
             "",
             "Executable files (*.exe);;All files (*.*)",
         )
         if not path:
             return
         path = os.path.normpath(path)
-        name = os.path.basename(path)
-        self._app_map[path] = name
+        self._app_map[path] = os.path.basename(path)
         self.selected_paths.add(path)
+        self._save_config()
         self._render_app_list()
 
     def _update_target_summary(self):
@@ -1280,17 +1775,17 @@ class App(QWidget):
             names = sorted(
                 self._app_map.get(p, os.path.basename(p)) for p in self.selected_paths
             )
-            full = f"Selected ({len(names)}): " + ", ".join(names)
+            full = f"{len(names)} selected · " + ", ".join(names)
             elided = self.target_summary.fontMetrics().elidedText(
-                full, Qt.ElideRight, max(260, self.width() - 64)
+                full, Qt.ElideRight, max(200, self.width() - 240)
             )
             self.target_summary.setText(elided)
             self.target_summary.setToolTip(full)
-            self.target_summary.setProperty("empty", False)
+            self.target_summary.setProperty("has_sel", True)
         else:
-            self.target_summary.setText("No application selected")
+            self.target_summary.setText("0 selected")
             self.target_summary.setToolTip("")
-            self.target_summary.setProperty("empty", True)
+            self.target_summary.setProperty("has_sel", False)
         _repolish(self.target_summary)
 
     def resizeEvent(self, event):
@@ -1298,34 +1793,23 @@ class App(QWidget):
         if hasattr(self, "target_summary"):
             self._update_target_summary()
 
-    def _update_hotkey_label(self):
-        self.hotkey_badge.setText(self._hotkey_display_text())
-
-    def _hotkey_display_text(self):
-        if self.hotkey["type"] == "keyboard":
-            return self.hotkey["value"].upper()
-        return MOUSE_NAMES.get(self.hotkey["value"], self.hotkey["value"].upper())
-
-    def _on_mode_selected(self, mode: str):
-        if mode == self._mode_val:
-            return
-        self._mode_val = mode
-        if mode in self._mode_buttons:
-            self._mode_buttons[mode].setChecked(True)
-        if mode != "cycle" and self._cycle_running:
-            self._stop_cycle()
-        self._update_mode_visibility()
-        self._register_hotkey()
+    # ---------------- Per-(Mode, Direction) Hotkey Engine ----------------
+    def _clear_hotkey_for(self, mode: str, dir_: str):
+        if self.capturing_slot is not None:
+            self.capturing_slot = None
+        if mode == "hold" and self._slot_active[("hold", dir_)]:
+            self._set_slot_active("hold", dir_, False)
+        self.hotkeys[mode][dir_] = None
+        self._register_hotkeys()
         self._save_config()
+        self._sync_hotkey_buttons()
 
-    # ---------------- Hotkey capture (keyboard + mouse) ----------------
-    def _capture_hotkey(self):
-        if self.capturing:
+    def _capture_hotkey_for(self, mode: str, dir_: str):
+        slot = (mode, dir_)
+        if self.capturing_slot == slot:
             return
-        self.capturing = True
-        self.hotkey_btn.setText("Press key / mouse...")
-        self.hotkey_btn.setProperty("capturing", True)
-        _repolish(self.hotkey_btn)
+        self.capturing_slot = slot
+        self._sync_hotkey_buttons()
 
         try:
             keyboard.unhook_all()
@@ -1336,8 +1820,7 @@ class App(QWidget):
         except Exception:
             pass
         with self._press_lock:
-            self._hk_vks = ()
-            self._key_held = False
+            self._bindings.clear()
 
         hooks = {}
         done_lock = threading.Lock()
@@ -1352,26 +1835,30 @@ class App(QWidget):
             except Exception:
                 pass
 
-        def finish(new_hotkey):
+        def finish(new_hotkey: dict | None):
             with done_lock:
-                if not self.capturing:
+                if self.capturing_slot != slot:
                     return
-                self.capturing = False
-            self.hotkey = new_hotkey
+                self.capturing_slot = None
+
+            if new_hotkey is not None:
+                for om in MODES:
+                    for od in DIRS:
+                        if (om, od) != slot and _same_hotkey(
+                            self.hotkeys[om][od], new_hotkey
+                        ):
+                            self.hotkeys[om][od] = None
+                self.hotkeys[mode][dir_] = new_hotkey
+            else:
+                self.hotkeys[mode][dir_] = None
+
             cleanup()
-            self._register_hotkey(from_capture=True)
+            self._register_hotkeys()
             self._save_config()
-
-            def _reset_btn():
-                self._update_hotkey_label()
-                self.hotkey_btn.setText("Change Hotkey")
-                self.hotkey_btn.setProperty("capturing", False)
-                _repolish(self.hotkey_btn)
-
-            self._ui_queue.put(_reset_btn)
+            self._ui_queue.put(self._sync_hotkey_buttons)
 
         def on_key(event):
-            if not self.capturing:
+            if self.capturing_slot != slot:
                 return
             sc = getattr(event, "scan_code", 0) or 0
             vk = (
@@ -1389,6 +1876,9 @@ class App(QWidget):
                     name = _vk_to_key_name(vk)
                 else:
                     return
+            if name.lower() in ("esc", "escape") or vk == 0x1B:
+                finish(None)
+                return
             hk = {"type": "keyboard", "value": name}
             if vk:
                 hk["vk"] = int(vk)
@@ -1397,7 +1887,7 @@ class App(QWidget):
             finish(hk)
 
         def on_mouse(event):
-            if not self.capturing:
+            if self.capturing_slot != slot:
                 return
             if isinstance(event, mouse.ButtonEvent) and event.event_type == mouse.DOWN:
                 if event.button == mouse.LEFT or event.button not in MOUSE_NAMES:
@@ -1410,7 +1900,7 @@ class App(QWidget):
             initially_down = {
                 vk for vk in all_vks if user32.GetAsyncKeyState(vk) & 0x8000
             }
-            while self.capturing and not self._stop_poller:
+            while self.capturing_slot == slot and not self._stop_poller:
                 for vk in list(initially_down):
                     if not (user32.GetAsyncKeyState(vk) & 0x8000):
                         initially_down.discard(vk)
@@ -1418,7 +1908,9 @@ class App(QWidget):
                     if vk in initially_down:
                         continue
                     if user32.GetAsyncKeyState(vk) & 0x8000:
-                        if vk in VK_TO_MOUSE:
+                        if vk == 0x1B:
+                            finish(None)
+                        elif vk in VK_TO_MOUSE:
                             finish({"type": "mouse", "value": VK_TO_MOUSE[vk]})
                         else:
                             sc = user32.MapVirtualKeyW(vk, 0)
@@ -1443,8 +1935,7 @@ class App(QWidget):
             pass
         threading.Thread(target=poll_capture, daemon=True).start()
 
-    # ---------------- Hotkey binding ----------------
-    def _register_hotkey(self, from_capture=False):
+    def _register_hotkeys(self):
         try:
             keyboard.unhook_all()
         except Exception:
@@ -1454,204 +1945,228 @@ class App(QWidget):
         except Exception:
             pass
 
-        if (
-            self.hotkey.get("type") == "mouse"
-            and self.hotkey.get("value") not in MOUSE_NAMES
-        ):
-            self.hotkey = {"type": "keyboard", "value": "f8"}
-
-        htype = self.hotkey["type"]
-        val = self.hotkey["value"]
-
-        if htype == "keyboard":
-            norm, vks, scans = _resolve_keyboard_hotkey(self.hotkey)
-        else:
-            norm = val
-            vk = MOUSE_VKS.get(val)
-            vks = (vk,) if vk else ()
-            scans = frozenset()
-
         user32 = ctypes.windll.user32
-        currently_down = any(user32.GetAsyncKeyState(v) & 0x8000 for v in vks)
+        new_bindings: dict[tuple[str, str], dict] = {}
+        has_kb = False
+        has_mouse = False
+
+        for m in MODES:
+            for d in DIRS:
+                hk = self.hotkeys[m][d]
+                if not hk:
+                    continue
+                htype = hk.get("type")
+                val = hk.get("value")
+                if htype == "mouse" and val not in MOUSE_NAMES:
+                    continue
+                if htype == "keyboard":
+                    norm, vks, scans = _resolve_keyboard_hotkey(hk)
+                    has_kb = True
+                else:
+                    norm = str(val)
+                    vk = MOUSE_VKS.get(val)
+                    vks = (vk,) if vk else ()
+                    scans = frozenset()
+                    has_mouse = True
+
+                currently_down = any(
+                    user32.GetAsyncKeyState(v) & 0x8000 for v in vks
+                )
+                new_bindings[(m, d)] = {
+                    "type": htype,
+                    "norm": norm,
+                    "vks": vks,
+                    "scans": scans,
+                    "held": False,
+                    "last_press": 0.0,
+                    "ignore_until_release": bool(currently_down),
+                }
 
         with self._press_lock:
-            self._key_held = False
-            self._hk_name = norm
-            self._hk_vks = vks
-            self._hk_scan_codes = scans
-            self._bind_gen = getattr(self, "_bind_gen", 0) + 1
-            self._ignore_until_release = bool(currently_down)
+            self._bindings = new_bindings
+            self._bind_gen += 1
 
-        if htype == "keyboard":
+        if has_kb:
             try:
                 keyboard.hook(self._on_key_event)
             except Exception:
                 pass
-        else:
+        if has_mouse:
             try:
-                mouse.on_button(self._on_press, buttons=(val,), types=(mouse.DOWN,))
-                mouse.on_button(self._on_release, buttons=(val,), types=(mouse.UP,))
+                mouse.hook(self._on_mouse_event)
             except Exception:
                 pass
 
-    def _matches_keyboard_hotkey(self, event) -> bool:
+    @staticmethod
+    def _matches_kb_binding(b: dict, event) -> bool:
         sc = getattr(event, "scan_code", 0) or 0
-        if sc > 0 and sc in self._hk_scan_codes:
+        if sc > 0 and sc in b["scans"]:
             return True
-        if sc < 0 and (-sc) in self._hk_vks:
+        if sc < 0 and (-sc) in b["vks"]:
             return True
         name = getattr(event, "name", None)
         if name:
             low = "i" if name == "İ" else name.lower()
-            if low == self._hk_name:
+            if low == b["norm"]:
                 return True
         return False
 
     def _on_key_event(self, event):
-        if self.capturing or not self._matches_keyboard_hotkey(event):
+        if self.capturing_slot is not None:
             return
-        if event.event_type == keyboard.KEY_DOWN:
-            self._on_press()
-        elif event.event_type == keyboard.KEY_UP:
-            self._on_release()
+        matched = []
+        with self._press_lock:
+            for slot, b in self._bindings.items():
+                if b["type"] == "keyboard" and self._matches_kb_binding(b, event):
+                    matched.append(slot)
+        for mode, dir_ in matched:
+            if event.event_type == keyboard.KEY_DOWN:
+                self._on_slot_press(mode, dir_)
+            elif event.event_type == keyboard.KEY_UP:
+                self._on_slot_release(mode, dir_)
+
+    def _on_mouse_event(self, event):
+        if self.capturing_slot is not None:
+            return
+        if not isinstance(event, mouse.ButtonEvent):
+            return
+        matched = []
+        with self._press_lock:
+            for slot, b in self._bindings.items():
+                if b["type"] == "mouse" and b["norm"] == event.button:
+                    matched.append(slot)
+        for mode, dir_ in matched:
+            if event.event_type == mouse.DOWN:
+                self._on_slot_press(mode, dir_)
+            elif event.event_type == mouse.UP:
+                self._on_slot_release(mode, dir_)
 
     def _poll_hotkey_loop(self):
         user32 = ctypes.windll.user32
-        was_down = False
+        was_down: dict[tuple[str, str], bool] = {}
         last_gen = -1
+
         while not self._stop_poller:
             try:
-                if self.capturing:
-                    was_down = False
+                if self.capturing_slot is not None:
+                    was_down.clear()
                     time.sleep(0.015)
                     continue
-                gen = getattr(self, "_bind_gen", 0)
-                vks = self._hk_vks
-                is_down = bool(vks) and any(
-                    user32.GetAsyncKeyState(vk) & 0x8000 for vk in vks
-                )
+
+                with self._press_lock:
+                    gen = self._bind_gen
+                    snap = {slot: b["vks"] for slot, b in self._bindings.items()}
+
                 if gen != last_gen:
                     last_gen = gen
-                    was_down = is_down
-                    if not is_down and self._ignore_until_release:
-                        with self._press_lock:
-                            self._ignore_until_release = False
-                elif vks:
-                    if is_down and not was_down:
-                        was_down = True
-                        self._on_press()
-                    elif not is_down and was_down:
-                        was_down = False
-                        self._on_release()
-                    elif not is_down and self._ignore_until_release:
-                        with self._press_lock:
-                            self._ignore_until_release = False
+                    was_down = {
+                        slot: bool(vks)
+                        and any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in vks)
+                        for slot, vks in snap.items()
+                    }
+                else:
+                    for slot, vks in snap.items():
+                        if not vks:
+                            continue
+                        is_down = any(
+                            user32.GetAsyncKeyState(vk) & 0x8000 for vk in vks
+                        )
+                        prev = was_down.get(slot, False)
+                        if is_down and not prev:
+                            was_down[slot] = True
+                            self._on_slot_press(slot[0], slot[1])
+                        elif not is_down and prev:
+                            was_down[slot] = False
+                            self._on_slot_release(slot[0], slot[1])
+                        elif not is_down:
+                            with self._press_lock:
+                                b = self._bindings.get(slot)
+                                if b and b["ignore_until_release"]:
+                                    b["ignore_until_release"] = False
             except Exception:
                 pass
             time.sleep(0.01)
 
-    def _on_press(self, *_args):
+    def _on_slot_press(self, mode: str, dir_: str):
+        slot = (mode, dir_)
         with self._press_lock:
-            if self._ignore_until_release or self._key_held:
+            b = self._bindings.get(slot)
+            if not b or b["ignore_until_release"] or b["held"]:
                 return
-
             now = time.monotonic()
-            if now - self._last_press_time < MIN_PRESS_INTERVAL:
+            if now - b["last_press"] < MIN_PRESS_INTERVAL:
                 return
-            self._last_press_time = now
-            self._key_held = True
+            b["last_press"] = now
+            b["held"] = True
 
-        mode = self._mode_val
+        if not self.selected_paths:
+            self._ui_queue.put(self._warn_no_app)
+            return
+
         if mode == "hold":
-            self._cut()
+            self._set_slot_active("hold", dir_, True)
         elif mode == "toggle":
-            self._toggle()
+            self._set_slot_active("toggle", dir_, not self._slot_active[slot])
         elif mode == "timed":
-            self._timed_cut()
+            self._trigger_timed(dir_)
         elif mode == "cycle":
-            self._toggle_cycle()
+            self._toggle_cycle(dir_)
+        elif mode in ("delay", "loss"):
+            self._set_slot_active(mode, dir_, not self._slot_active[slot])
 
-    def _on_release(self, *_args):
+    def _on_slot_release(self, mode: str, dir_: str):
+        slot = (mode, dir_)
         with self._press_lock:
-            if self._ignore_until_release:
-                self._ignore_until_release = False
+            b = self._bindings.get(slot)
+            if not b:
                 return
-            if not self._key_held:
+            if b["ignore_until_release"]:
+                b["ignore_until_release"] = False
                 return
-            self._key_held = False
-        if self._mode_val == "hold":
-            self._restore()
+            if not b["held"]:
+                return
+            b["held"] = False
 
-    # ---------------- Network actions ----------------
-    def _cut(self):
-        if self.is_cut:
-            return
-        if not self.selected_paths:
-            self._ui_queue.put(self._warn_no_app)
-            return
-        self.is_cut = True
-        use_buf = self.buffer_packets
-        try:
-            net.cut_apps(list(self.selected_paths), buffer_packets=use_buf)
-        except Exception as exc:
-            self.is_cut = False
-            msg = str(exc)
-            self._ui_queue.put(
-                lambda m=msg: QMessageBox.critical(self, "Network Engine Error", m)
-            )
-            return
-        self._ui_queue.put(lambda b=use_buf: self._set_status(False, b))
+        if mode == "hold":
+            self._set_slot_active("hold", dir_, False)
 
-    def _restore(self):
-        if not self.is_cut:
-            return
-        self.is_cut = False
-        try:
-            net.restore_apps()
-        except Exception:
-            pass
-        use_buf = self.buffer_packets
-        self._ui_queue.put(lambda b=use_buf: self._set_status(True, b))
+    # ---------------- Simultaneous Mode & Per-Direction Network Engine ----------------
+    def _set_slot_active(self, mode: str, dir_: str, active: bool):
+        was_any = any(self._slot_active[(mode, d)] for d in DIRS)
+        self._slot_active[(mode, dir_)] = active
+        if active and not was_any:
+            self._mode_start_time[mode] = time.monotonic()
+        self._reconcile_network()
 
-    def _warn_no_app(self):
-        QMessageBox.warning(
-            self,
-            "No Application Selected",
-            "Please select at least one target application before using the hotkey.",
-        )
-
-    def _toggle(self):
-        self._restore() if self.is_cut else self._cut()
-
-    def _timed_cut(self):
-        if self.is_cut:
+    def _trigger_timed(self, dir_: str):
+        if self._slot_active[("timed", dir_)]:
+            self._timed_gen[dir_] += 1
+            self._set_slot_active("timed", dir_, False)
             return
-        if not self.selected_paths:
-            self._ui_queue.put(self._warn_no_app)
-            return
+
         try:
             dur = max(0.1, float(self._duration_str.replace(",", ".")))
         except ValueError:
             dur = 5.0
-        self._cut()
-        threading.Thread(target=self._timed_restore, args=(dur,), daemon=True).start()
 
-    def _timed_restore(self, dur):
-        time.sleep(dur)
-        self._restore()
+        self._timed_gen[dir_] += 1
+        my_gen = self._timed_gen[dir_]
+        self._set_slot_active("timed", dir_, True)
 
-    # ---------------- Cycle mode (repeating On/Off loop) ----------------
-    def _toggle_cycle(self):
-        if self._cycle_running:
-            self._stop_cycle()
-        else:
-            self._start_cycle()
+        def _wait_and_end():
+            time.sleep(dur)
+            if self._timed_gen[dir_] == my_gen and self._slot_active[("timed", dir_)]:
+                self._set_slot_active("timed", dir_, False)
 
-    def _start_cycle(self):
-        if self._cycle_running:
-            return
-        if not self.selected_paths:
-            self._ui_queue.put(self._warn_no_app)
+        threading.Thread(target=_wait_and_end, daemon=True).start()
+
+    def _toggle_cycle(self, dir_: str):
+        cs = self._cycle_state[dir_]
+        if cs["running"]:
+            cs["running"] = False
+            cs["cut"] = False
+            cs["stop"].set()
+            self._reconcile_network()
             return
 
         try:
@@ -1663,37 +2178,221 @@ class App(QWidget):
         except ValueError:
             off_ms = 2000
 
-        self._cycle_stop_event.clear()
-        self._cycle_running = True
-        self._cycle_thread = threading.Thread(
+        cs["stop"].clear()
+        cs["running"] = True
+        self._mode_start_time["cycle"] = time.monotonic()
+        threading.Thread(
             target=self._cycle_loop,
-            args=(on_ms / 1000.0, off_ms / 1000.0),
+            args=(dir_, on_ms / 1000.0, off_ms / 1000.0),
             daemon=True,
+        ).start()
+
+    def _cycle_loop(self, dir_: str, on_s: float, off_s: float):
+        cs = self._cycle_state[dir_]
+        ev = cs["stop"]
+        while not ev.is_set():
+            cs["cut"] = True
+            self._mode_start_time["cycle"] = time.monotonic()
+            self._reconcile_network()
+            if ev.wait(on_s):
+                break
+            cs["cut"] = False
+            self._mode_start_time["cycle"] = time.monotonic()
+            self._reconcile_network()
+            if ev.wait(off_s):
+                break
+        cs["cut"] = False
+        cs["running"] = False
+        self._reconcile_network()
+
+    def _reset_all_modes(self):
+        for d in DIRS:
+            self._timed_gen[d] += 1
+            cs = self._cycle_state[d]
+            cs["running"] = False
+            cs["cut"] = False
+            cs["stop"].set()
+        for key in self._slot_active:
+            self._slot_active[key] = False
+        self._reconcile_network()
+
+    def _parsed_delay_val(self) -> int:
+        try:
+            return max(0, int(float(self._delay_ms_str.replace(",", "."))))
+        except ValueError:
+            return 150
+
+    def _parsed_loss_val(self) -> float:
+        try:
+            return max(0.0, min(100.0, float(self._loss_pct_str.replace(",", "."))))
+        except ValueError:
+            return 25.0
+
+    def _compute_dir_specs(self) -> tuple[dict, dict]:
+        def _cut_for(side: str) -> bool:
+            return (
+                self._slot_active[("hold", "both")]
+                or self._slot_active[("hold", side)]
+                or self._slot_active[("toggle", "both")]
+                or self._slot_active[("toggle", side)]
+                or self._slot_active[("timed", "both")]
+                or self._slot_active[("timed", side)]
+                or (self._cycle_state["both"]["running"] and self._cycle_state["both"]["cut"])
+                or (self._cycle_state[side]["running"] and self._cycle_state[side]["cut"])
+            )
+
+        d_val = self._parsed_delay_val()
+        l_val = self._parsed_loss_val()
+
+        out_spec = {
+            "cut": _cut_for("out"),
+            "buffer": self.buffer_packets,
+            "delay_ms": d_val
+            if (self._slot_active[("delay", "both")] or self._slot_active[("delay", "out")])
+            else 0,
+            "loss_pct": l_val
+            if (self._slot_active[("loss", "both")] or self._slot_active[("loss", "out")])
+            else 0.0,
+        }
+        in_spec = {
+            "cut": _cut_for("in"),
+            "buffer": self.buffer_packets,
+            "delay_ms": d_val
+            if (self._slot_active[("delay", "both")] or self._slot_active[("delay", "in")])
+            else 0,
+            "loss_pct": l_val
+            if (self._slot_active[("loss", "both")] or self._slot_active[("loss", "in")])
+            else 0.0,
+        }
+        return out_spec, in_spec
+
+    def _reconcile_network(self):
+        out_spec, in_spec = self._compute_dir_specs()
+        want_any = any(
+            s["cut"] or s["delay_ms"] > 0 or s["loss_pct"] > 0.0
+            for s in (out_spec, in_spec)
         )
-        self._cycle_thread.start()
 
-    def _stop_cycle(self):
-        if not self._cycle_running:
-            return
-        self._cycle_running = False
-        self._cycle_stop_event.set()
+        with self._net_lock:
+            if want_any and not self.selected_paths:
+                for key in self._slot_active:
+                    self._slot_active[key] = False
+                for cs in self._cycle_state.values():
+                    cs["running"] = False
+                    cs["cut"] = False
+                    cs["stop"].set()
+                self._net_active = False
+                self._ui_queue.put(self._warn_no_app)
+                self._ui_queue.put(self._refresh_status_ui)
+                return
 
-    def _cycle_loop(self, on_s, off_s):
-        while not self._cycle_stop_event.is_set():
-            self._cut()
-            if self._cycle_stop_event.wait(on_s):
-                break
-            self._restore()
-            if self._cycle_stop_event.wait(off_s):
-                break
-        self._restore()
-        self._cycle_running = False
+            if want_any:
+                try:
+                    net.apply_state(
+                        list(self.selected_paths),
+                        out_spec=out_spec,
+                        in_spec=in_spec,
+                        protocol=self.protocol,
+                    )
+                    self._net_active = True
+                except Exception as exc:
+                    for key in self._slot_active:
+                        self._slot_active[key] = False
+                    for cs in self._cycle_state.values():
+                        cs["running"] = False
+                        cs["cut"] = False
+                        cs["stop"].set()
+                    self._net_active = False
+                    msg = str(exc)
+                    self._ui_queue.put(
+                        lambda m=msg: QMessageBox.critical(
+                            self, "Network Engine Error", m
+                        )
+                    )
+            else:
+                self._net_active = False
+                try:
+                    net.restore_apps()
+                except Exception:
+                    pass
 
-    def _set_status(self, connected: bool, buffering: bool | None = None):
-        if buffering is None:
-            buffering = self.buffer_packets
-        self.title_bar.set_status(connected, buffering)
-        self.overlay.set_status(connected, buffering)
+        self._ui_queue.put(self._refresh_status_ui)
+
+    def _warn_no_app(self):
+        QMessageBox.warning(
+            self,
+            "No Target Selected",
+            "Select at least one target process before triggering a mode.",
+        )
+
+    def _mode_row_info(self) -> dict[str, tuple[str, str, str]]:
+        """Returns mode -> (state_prop, state_text, dot_color) for UI & Overlay."""
+        info: dict[str, tuple[str, str, str]] = {}
+        d_val = self._parsed_delay_val()
+        l_val = self._parsed_loss_val()
+
+        for m in MODES:
+            if m == "cycle":
+                out_c = self._cycle_state["both"]["cut"] or self._cycle_state["out"]["cut"]
+                in_c = self._cycle_state["both"]["cut"] or self._cycle_state["in"]["cut"]
+                any_run = any(c["running"] for c in self._cycle_state.values())
+                if not any_run:
+                    info[m] = ("off", "OFF", "#22c55e")
+                elif out_c or in_c:
+                    pref = "" if (out_c and in_c) else ("OUT " if out_c else "IN ")
+                    dkey = "both" if (out_c and in_c) else ("out" if out_c else "in")
+                    if self.buffer_packets:
+                        info[m] = (
+                            "buffer",
+                            f"{pref}BUF {net.buffered_count(dkey)}p",
+                            "#f59e0b",
+                        )
+                    else:
+                        info[m] = ("cut", f"{pref}CUT", "#ef4444")
+                else:
+                    info[m] = ("wait", "WAIT", "#888888")
+                continue
+
+            out_on = self._slot_active[(m, "both")] or self._slot_active[(m, "out")]
+            in_on = self._slot_active[(m, "both")] or self._slot_active[(m, "in")]
+            if not out_on and not in_on:
+                info[m] = ("off", "OFF", "#22c55e")
+                continue
+
+            pref = "" if (out_on and in_on) else ("OUT " if out_on else "IN ")
+            dkey = "both" if (out_on and in_on) else ("out" if out_on else "in")
+            if m == "delay":
+                info[m] = ("delay", f"{pref}{d_val}ms", "#38bdf8")
+            elif m == "loss":
+                info[m] = ("loss", f"{pref}{l_val:g}%", "#f97316")
+            elif self.buffer_packets:
+                info[m] = (
+                    "buffer",
+                    f"{pref}BUF {net.buffered_count(dkey)}p",
+                    "#f59e0b",
+                )
+            else:
+                info[m] = ("cut", f"{pref}CUT", "#ef4444")
+
+        return info
+
+    def _refresh_status_ui(self):
+        out_spec, in_spec = self._compute_dir_specs()
+        self.title_bar.set_status(out_spec, in_spec)
+        row_info = self._mode_row_info()
+
+        for m in MODES:
+            st_prop, _st_txt, dot_col = row_info[m]
+            ui = self._mode_ui[m]
+            is_active = st_prop != "off"
+            col = dot_col if is_active else "#2c2c2c"
+            ui["dot"].setStyleSheet(f"background-color: {col}; border-radius: 3px;")
+            if ui["frame"].property("active") != is_active:
+                ui["frame"].setProperty("active", is_active)
+                _repolish(ui["frame"])
+
+        if hasattr(self, "overlay"):
+            self.overlay.sync(self.overlays, row_info, self._mode_start_time)
 
     def closeEvent(self, event):
         self.on_close()
@@ -1704,8 +2403,9 @@ class App(QWidget):
             return
         self._closed = True
         self._stop_poller = True
-        self._stop_cycle()
+        self._reset_all_modes()
         self._queue_timer.stop()
+        self._tick_timer.stop()
         self._save_config()
         net.force_clean()
         try:
@@ -1725,7 +2425,7 @@ class App(QWidget):
 def main():
     qt_app = QApplication(sys.argv)
     qt_app.setStyleSheet(APP_QSS)
-    qt_app.setFont(QFont("Segoe UI", 10))
+    qt_app.setFont(QFont("Segoe UI", 9))
 
     win = App()
     win.show()
