@@ -1,18 +1,24 @@
 # NetCutter
 
-A lightweight, modern Windows utility for per-application network cutting, packet buffering, artificial latency, and packet loss simulation using global keyboard and mouse hotkeys. Built for testing connection-loss handling, packet bursts, and anti-lag-switch mechanics in your own games while keeping voice chat and other apps online.
+A lightweight, modern Windows utility for per-application network cutting, packet buffering, artificial latency, packet loss simulation, and passive live traffic monitoring using global keyboard and mouse hotkeys. Built for testing connection-loss handling, packet bursts, and anti-lag-switch mechanics in your own games while keeping voice chat and other apps online.
 
 ## Screenshots
 
 <p align="center">
-  <img src="images/screenshot-main.png" width="540" alt="NetCutter main interface"><br>
-  <em>Main interface — dense process selector, protocol &amp; buffer controls, overlay settings, and per-mode BOTH / OUT / IN hotkeys</em>
+  <img src="images/screenshot-main.png" width="580" alt="NetCutter main interface"><br>
+  <em>Main interface — dense process selector, separated Network &amp; Overlay control strips, and per-mode BOTH / OUT / IN hotkeys</em>
 </p>
 
-<p align="center">
-  <img src="images/screenshot-overlay.png" alt="NetCutter on-screen overlay"><br>
-  <em>Scalable, click-through on-screen overlay showing per-mode live state and timers</em>
-</p>
+<table>
+  <tr>
+    <td align="center"><img src="images/screenshot-overlay.png" alt="NetCutter status overlay"></td>
+    <td align="center"><img src="images/screenshot-traffic.png" alt="NetCutter live traffic graphs overlay"></td>
+  </tr>
+  <tr>
+    <td align="center"><em>Per-mode status overlay (scalable &amp; click-through)</em></td>
+    <td align="center"><em>Passive live OUT/IN packet rate &amp; byte-size graphs</em></td>
+  </tr>
+</table>
 
 ## Features
 
@@ -26,13 +32,15 @@ A lightweight, modern Windows utility for per-application network cutting, packe
   - **Delay** — injects artificial latency (`ms`) on matching packets.
   - **Loss** — drops a configurable percentage (`%`) of matching packets.
 - **Two Packet Engines**:
-  - **Standard Drop (`Packet Buffer: OFF`)** — blocks traffic in `<1ms` via a dynamic Windows Filtering Platform (WFP / `fwpuclnt.dll`) session.
-  - **Packet Buffer (`Packet Buffer: ON`)** — intercepts matching packets via WinDivert (`pydivert`), holds them in independent outbound/inbound FIFO memory queues, and flushes/sends all queued packets on release.
+  - **Standard Drop (`Buffer: OFF`)** — blocks traffic in `<1ms` via a dynamic Windows Filtering Platform (WFP / `fwpuclnt.dll`) session.
+  - **Packet Buffer (`Buffer: ON`)** — intercepts matching packets via WinDivert (`pydivert`), holds them in independent outbound/inbound FIFO memory queues, and flushes/sends all queued packets on release.
 - **Protocol Filter (`All` / `UDP` / `TCP`)**: isolate game UDP traffic without affecting TCP/HTTP requests.
-- **Customizable Overlay**:
+- **Max Active Time Failsafe (`Max [s] ON/OFF`)**: automatically disables all active modes and restores traffic/flushes buffers after a configurable limit (e.g. `12s`), regardless of which mode is active.
+- **Customizable Overlays**:
   - Per-mode `OVL` (`ON` / `OFF`) toggles — only enabled modes appear on screen.
-  - Live scaling (`70%` – `200%`), draggable positioning, and **Click-Through Lock** (`WS_EX_TRANSPARENT`) so mouse clicks pass straight through to your game.
-- **Full Session Persistence**: window position/size, overlay position/scale/lock, hotkeys, mode parameters, protocol/buffer toggles, and saved targets are automatically saved in `%APPDATA%\NetCutter\config.json`.
+  - Live scaling (`70%` – `200%`), **Click-Through Lock** (`WS_EX_TRANSPARENT`), and **2nd Monitor Free-Resize Mode (`2ND MON`)** with interactive corner resize grips for large secondary-monitor dashboards.
+  - **Traffic Monitor Overlay (`GRAPHS`)**: passive `WinDivert` `SNIFF` overlay (zero packet delay) displaying fixed-ceiling live graphs for `OUT` / `IN` packet rate (`0–200/s`) and packet byte sizes (`0–1500B`).
+- **Full Session Persistence**: window position/size, overlay positions/scales/free-sizes/lock, hotkeys, mode parameters, protocol/buffer/max-time toggles, and saved targets are automatically saved in `%APPDATA%\NetCutter\config.json`.
 
 ## Requirements
 
@@ -54,7 +62,7 @@ python -m venv .venv
 build.bat
 ```
 
-Produces `dist\NetCutter.exe` with automatic UAC Administrator elevation and bundled `WinDivert64.dll` / `WinDivert64.sys`.
+Produces `dist\NetCutter.exe` with embedded icon (`netcutter.ico`), automatic UAC Administrator elevation, and bundled `WinDivert64.dll` / `WinDivert64.sys`.
 
 ## Scope and Intended Use
 

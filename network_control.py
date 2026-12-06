@@ -229,6 +229,20 @@ _shaper_cfg = {
     "in": dict(_EMPTY_DIR),
 }
 
+# Passive SNIFF traffic monitor state (read-only, never delays packets)
+_mon_lock = threading.Lock()
+_mon_stop_event = threading.Event()
+_mon_thread: threading.Thread | None = None
+_mon_recv_lock = threading.Lock()
+_mon_recv_handle = None
+_mon_cfg_lock = threading.Lock()
+_mon_cfg = {"norm_paths": frozenset(), "protocol": "all"}
+_mon_stats_lock = threading.Lock()
+_mon_cur_out_pkts = 0
+_mon_cur_in_pkts = 0
+_mon_out_sizes: deque = deque(maxlen=60)
+_mon_in_sizes: deque = deque(maxlen=60)
+
 
 def is_admin() -> bool:
     try:
@@ -799,9 +813,171 @@ def restore_apps():
         _clear_wfp_filters_locked()
 
 
+def _monitor_worker(stop_event: threading.Event):
+    global _mon_recv_handle, _mon_cur_out_pkts, _mon_cur_in_pkts
+    tcp_ports: set[int] = set()
+    udp_ports: set[int] = set()
+    ports_lock = threading.Lock()
+    pid_cache: dict[int, str | None] = {}
+    filter_change_ev = threading.Event()
+    active_key_box: list = [None]
+    last_cache_clear = time.monotonic()
+
+    def _port_loop():
+        nonlocal last_cache_clear, tcp_ports, udp_ports
+        while not stop_event.is_set():
+            with _mon_cfg_lock:
+                norm_paths = _mon_cfg["norm_paths"]
+                protocol = _mon_cfg["protocol"]
+            now = time.monotonic()
+            if now - last_cache_clear >= PID_CACHE_TTL_S:
+                pid_cache.clear()
+                last_cache_clear = now
+            tp, up = (
+                _get_target_ports(norm_paths, pid_cache, protocol)
+                if norm_paths
+                else (set(), set())
+            )
+            with ports_lock:
+                tcp_ports = tp
+                udp_ports = up
+            new_key = (frozenset(tp), frozenset(up), protocol)
+            if new_key != active_key_box[0]:
+                active_key_box[0] = new_key
+                with _mon_recv_lock:
+                    h = _mon_recv_handle
+                _shutdown_recv_handle(h)
+                filter_change_ev.set()
+            stop_event.wait(0.25)
+
+    pt = threading.Thread(target=_port_loop, daemon=True)
+    pt.start()
+
+    try:
+        while not stop_event.is_set():
+            filter_change_ev.clear()
+            key = active_key_box[0]
+            if key is None:
+                filter_change_ev.wait(0.1)
+                continue
+            tp_set, up_set, protocol = key
+            flt, _ = _build_divert_filter(set(tp_set), set(up_set), True, True, protocol)
+            if flt is None:
+                filter_change_ev.wait(0.1)
+                continue
+
+            try:
+                h = WinDivert(flt, priority=30, flags=Flag.SNIFF | Flag.RECV_ONLY)
+                h.open()
+            except Exception:
+                stop_event.wait(0.2)
+                continue
+
+            with _mon_recv_lock:
+                _mon_recv_handle = h
+                if stop_event.is_set() or active_key_box[0] != key:
+                    _shutdown_recv_handle(h)
+
+            try:
+                while not stop_event.is_set() and active_key_box[0] == key:
+                    try:
+                        pkt = h.recv()
+                    except Exception:
+                        break
+                    with ports_lock:
+                        cur_tp, cur_up = tcp_ports, udp_ports
+                    side = _classify_packet(pkt, cur_tp, cur_up)
+                    if side is None:
+                        continue
+                    pkt_len = len(pkt.raw)
+                    with _mon_stats_lock:
+                        if side == "out":
+                            _mon_cur_out_pkts += 1
+                            _mon_out_sizes.append(pkt_len)
+                        else:
+                            _mon_cur_in_pkts += 1
+                            _mon_in_sizes.append(pkt_len)
+            finally:
+                with _mon_recv_lock:
+                    if _mon_recv_handle is h:
+                        _mon_recv_handle = None
+                try:
+                    h.close()
+                except Exception:
+                    pass
+    finally:
+        stop_event.set()
+        filter_change_ev.set()
+        pt.join(timeout=1.0)
+
+
+def start_monitor(program_paths, protocol: str = "all"):
+    """Starts passive SNIFF packet monitoring for the selected executables."""
+    global _mon_thread
+    if WinDivert is None:
+        return
+    update_monitor_targets(program_paths, protocol)
+    with _mon_lock:
+        if _mon_thread is not None and _mon_thread.is_alive():
+            return
+        _mon_stop_event.clear()
+        _mon_thread = threading.Thread(
+            target=_monitor_worker, args=(_mon_stop_event,), daemon=True
+        )
+        _mon_thread.start()
+
+
+def update_monitor_targets(program_paths, protocol: str = "all"):
+    norm_paths = set()
+    for p in program_paths or ():
+        try:
+            ap = os.path.normpath(os.path.abspath(p))
+            norm_paths.add(os.path.normcase(ap))
+            norm_paths.add(os.path.normcase(os.path.realpath(ap)))
+        except Exception:
+            continue
+    protocol = protocol if protocol in ("all", "udp", "tcp") else "all"
+    with _mon_cfg_lock:
+        _mon_cfg["norm_paths"] = frozenset(norm_paths)
+        _mon_cfg["protocol"] = protocol
+
+
+def stop_monitor():
+    global _mon_thread, _mon_cur_out_pkts, _mon_cur_in_pkts
+    with _mon_lock:
+        thread = _mon_thread
+        _mon_thread = None
+    if thread is not None:
+        _mon_stop_event.set()
+        with _mon_recv_lock:
+            h = _mon_recv_handle
+        _shutdown_recv_handle(h)
+        if thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+    with _mon_stats_lock:
+        _mon_cur_out_pkts = 0
+        _mon_cur_in_pkts = 0
+        _mon_out_sizes.clear()
+        _mon_in_sizes.clear()
+
+
+def consume_monitor_tick() -> tuple[int, int, list[int], list[int]]:
+    """Returns (out_pkts_since_last_tick, in_pkts_since_last_tick, recent_out_bytes, recent_in_bytes)."""
+    global _mon_cur_out_pkts, _mon_cur_in_pkts
+    with _mon_stats_lock:
+        op = _mon_cur_out_pkts
+        ip = _mon_cur_in_pkts
+        _mon_cur_out_pkts = 0
+        _mon_cur_in_pkts = 0
+        osizes = list(_mon_out_sizes)
+        isizes = list(_mon_in_sizes)
+    return op, ip, osizes, isizes
+
+
 def force_clean():
-    """Stops all shaping/blocking and closes the dynamic WFP session."""
+    """Stops all shaping/blocking/monitoring and closes the dynamic WFP session."""
     global _engine
+    stop_monitor()
     restore_apps()
     with _lock:
         if _engine.value:

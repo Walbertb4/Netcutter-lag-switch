@@ -7,7 +7,9 @@ overlay toggles, click-through overlay lock, overlay scaling, and full
 session persistence.
 """
 
+from collections import deque
 import ctypes
+from ctypes import wintypes
 import json
 import os
 import queue
@@ -17,8 +19,8 @@ import time
 
 import keyboard
 import mouse
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -41,14 +43,33 @@ import network_control as net
 import process_utils
 
 GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080
+HWND_TOPMOST = wintypes.HWND(-1)
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+
+_user32_w = ctypes.WinDLL("user32", use_last_error=True)
+_user32_w.SetWindowPos.argtypes = [
+    wintypes.HWND,
+    wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_uint,
+]
+_user32_w.SetWindowPos.restype = wintypes.BOOL
+_user32_w.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32_w.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+_user32_w.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+_user32_w.SetWindowLongPtrW.restype = ctypes.c_ssize_t
 
 MIN_PRESS_INTERVAL = 0.15
 TIMER_TICK_MS = 100
@@ -166,6 +187,18 @@ QFrame#Divider {
     background-color: #151515;
     max-height: 1px;
     min-height: 1px;
+}
+
+QFrame#StripBox {
+    background-color: #090909;
+    border: 1px solid #181818;
+    border-radius: 4px;
+}
+
+QFrame#ControlGroup {
+    background-color: #0e0e0e;
+    border: 1px solid #222222;
+    border-radius: 3px;
 }
 
 QLabel#ColHeader {
@@ -557,6 +590,11 @@ def _repolish(widget: QWidget):
     widget.style().polish(widget)
 
 
+def _resource_path(filename: str) -> str:
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, filename)
+
+
 def _clamp_to_screens(x: int, y: int, w: int = 120, h: int = 40) -> tuple[int, int]:
     try:
         screens = QApplication.screens()
@@ -739,15 +777,55 @@ class TitleBar(QFrame):
             self.window()._save_config()
 
 
+def _apply_overlay_win32(widget: QWidget, locked: bool):
+    try:
+        hwnd = wintypes.HWND(int(widget.winId()))
+        style = _user32_w.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        style |= WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED
+        if locked:
+            style |= WS_EX_TRANSPARENT
+        else:
+            style &= ~WS_EX_TRANSPARENT
+        _user32_w.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
+        _user32_w.SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+    except Exception:
+        pass
+
+
+def _raise_overlay_topmost(widget: QWidget):
+    if not widget.isVisible():
+        return
+    try:
+        _user32_w.SetWindowPos(
+            wintypes.HWND(int(widget.winId())),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    except Exception:
+        pass
+
+
 class Overlay(QWidget):
     """Always-on-top, non-activating multi-row overlay with exact auto-sizing."""
 
     def __init__(self, on_moved=None):
         super().__init__(
             None,
-            Qt.FramelessWindowHint
+            Qt.Window
+            | Qt.FramelessWindowHint
             | Qt.WindowStaysOnTopHint
-            | Qt.Tool
             | Qt.WindowDoesNotAcceptFocus,
         )
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -756,6 +834,8 @@ class Overlay(QWidget):
         self._scale = 1.0
         self._dot_size = 6
         self._locked = False
+        self._free_resize = False
+        self._applying_font = False
 
         self._outer = QVBoxLayout(self)
         self._outer.setContentsMargins(1, 1, 1, 1)
@@ -811,11 +891,22 @@ class Overlay(QWidget):
                 "timer": timer_lbl,
             }
 
+        grip_row = QHBoxLayout()
+        grip_row.setContentsMargins(0, 0, 0, 0)
+        grip_row.addStretch(1)
+        self._grip = QSizeGrip(self)
+        self._grip.setFixedSize(12, 12)
+        self._grip.setVisible(False)
+        grip_row.addWidget(self._grip)
+        self._box_layout.addLayout(grip_row)
+
         self._drag_offset: QPoint | None = None
         self.set_scale(1.0)
         self.move(36, 36)
 
     def _refit(self):
+        if self._free_resize:
+            return
         for r in self._rows.values():
             for key in ("name", "state", "timer"):
                 lbl = r[key]
@@ -829,34 +920,83 @@ class Overlay(QWidget):
         self._outer.activate()
         self.adjustSize()
 
+    def _apply_visual_scale(self, scale: float):
+        if self._applying_font:
+            return
+        self._applying_font = True
+        try:
+            scale = max(0.7, min(3.2, round(float(scale), 2)))
+            font_px = max(8, round(11 * scale))
+            self._dot_size = max(4, round(6 * scale))
+            dot_r = self._dot_size // 2
+            pad_x = max(6, round(10 * scale))
+            pad_y = max(3, round(6 * scale))
+            row_gap = max(2, round(4 * scale))
+            col_gap = max(4, round(8 * scale))
+
+            self.setStyleSheet(OVERLAY_QSS_TMPL.format(font_px=font_px))
+            self._box_layout.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
+            self._box_layout.setSpacing(row_gap)
+
+            for r in self._rows.values():
+                r["layout"].setSpacing(col_gap)
+                r["dot"].setFixedSize(self._dot_size, self._dot_size)
+                r["state"].setMinimumWidth(max(56, round(82 * scale)))
+                r["timer"].setMinimumWidth(max(30, round(42 * scale)))
+                cur_style = r["dot"].styleSheet()
+                if "background-color:" in cur_style:
+                    col = cur_style.split("background-color:")[1].split(";")[0].strip()
+                    r["dot"].setStyleSheet(
+                        f"background-color: {col}; border-radius: {dot_r}px;"
+                    )
+        finally:
+            self._applying_font = False
+
     def set_scale(self, scale: float):
         scale = max(0.7, min(2.0, round(float(scale), 2)))
         self._scale = scale
-        font_px = max(8, round(11 * scale))
-        self._dot_size = max(4, round(6 * scale))
-        dot_r = self._dot_size // 2
-        pad_x = max(6, round(10 * scale))
-        pad_y = max(3, round(6 * scale))
-        row_gap = max(2, round(4 * scale))
-        col_gap = max(4, round(8 * scale))
+        if not self._free_resize:
+            self._apply_visual_scale(scale)
+            self._refit()
 
-        self.setStyleSheet(OVERLAY_QSS_TMPL.format(font_px=font_px))
-        self._box_layout.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
-        self._box_layout.setSpacing(row_gap)
+    def _free_scale_for_size(self) -> float:
+        vis_rows = max(
+            1,
+            sum(1 for r in self._rows.values() if r["widget"].isVisibleTo(self._box)),
+        )
+        scale_w = self.width() / 230.0
+        scale_h = max(0.7, (self.height() - 28) / (vis_rows * 26.0))
+        return max(0.7, min(3.0, min(scale_w, scale_h)))
 
-        for r in self._rows.values():
-            r["layout"].setSpacing(col_gap)
-            r["dot"].setFixedSize(self._dot_size, self._dot_size)
-            r["state"].setMinimumWidth(max(56, round(82 * scale)))
-            r["timer"].setMinimumWidth(max(30, round(42 * scale)))
-            cur_style = r["dot"].styleSheet()
-            if "background-color:" in cur_style:
-                col = cur_style.split("background-color:")[1].split(";")[0].strip()
-                r["dot"].setStyleSheet(
-                    f"background-color: {col}; border-radius: {dot_r}px;"
-                )
+    def set_free_resize(self, enabled: bool, saved_size: list[int] | None = None):
+        self._free_resize = bool(enabled)
+        self._grip.setVisible(self._free_resize)
+        if self._free_resize:
+            self._outer.setSizeConstraint(QLayout.SetDefaultConstraint)
+            self._box_layout.setSizeConstraint(QLayout.SetDefaultConstraint)
+            self._box.setMinimumSize(0, 0)
+            self._box.setMaximumSize(16777215, 16777215)
+            self.setMinimumSize(200, 56)
+            self.setMaximumSize(1600, 900)
+            if saved_size and len(saved_size) == 2:
+                self.resize(max(200, int(saved_size[0])), max(56, int(saved_size[1])))
+            else:
+                self.resize(max(340, self.width()), max(96, self.height()))
+            self._apply_visual_scale(self._free_scale_for_size())
+            self._outer.invalidate()
+            self._outer.activate()
+        else:
+            self._outer.setSizeConstraint(QLayout.SetFixedSize)
+            self._box_layout.setSizeConstraint(QLayout.SetFixedSize)
+            self._apply_visual_scale(self._scale)
+            self._refit()
 
-        self._refit()
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._free_resize and not self._applying_font:
+            self._apply_visual_scale(self._free_scale_for_size())
+            if self._on_moved is not None and self.isVisible():
+                self._on_moved()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -868,27 +1008,7 @@ class Overlay(QWidget):
         self._apply_win32_styles()
 
     def _apply_win32_styles(self):
-        try:
-            hwnd = int(self.winId())
-            user32 = ctypes.windll.user32
-            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            style |= WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED
-            if self._locked:
-                style |= WS_EX_TRANSPARENT
-            else:
-                style &= ~WS_EX_TRANSPARENT
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
-            user32.SetWindowPos(
-                hwnd,
-                0,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-            )
-        except Exception:
-            pass
+        _apply_overlay_win32(self, self._locked)
 
     def mousePressEvent(self, event):
         if self._locked:
@@ -975,6 +1095,287 @@ class Overlay(QWidget):
                 self.hide()
 
 
+class _DualGraph(QWidget):
+    """Lightweight matte-black dual-series live line graph (OUT=amber, IN=cyan)."""
+
+    def __init__(self, unit: str, fixed_ceil: int = 200):
+        super().__init__()
+        self._unit = unit
+        self._fixed_ceil = max(1, int(fixed_ceil))
+        self._out: list[int] = [0] * 60
+        self._in: list[int] = [0] * 60
+        self.setMinimumSize(230, 56)
+
+    def set_series(self, out_vals: list[int], in_vals: list[int]):
+        self._out = out_vals[-60:] if out_vals else [0]
+        self._in = in_vals[-60:] if in_vals else [0]
+        self.update()
+
+    def paintEvent(self, _event):
+        w, h = self.width(), self.height()
+        if w < 10 or h < 10:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+
+        # Canvas + 1px border + faint guide lines
+        p.fillRect(0, 0, w, h, QColor("#080808"))
+        p.setPen(QPen(QColor("#141414"), 1))
+        p.drawLine(1, h // 2, w - 2, h // 2)
+        p.drawLine(1, h // 4, w - 2, h // 4)
+        p.drawLine(1, (3 * h) // 4, w - 2, (3 * h) // 4)
+
+        peak = self._fixed_ceil
+
+        def _draw_series(vals: list[int], stroke_hex: str, fill_rgba: tuple):
+            n = len(vals)
+            if n < 2:
+                return
+            pad_x, pad_top, pad_bot = 3.0, 6.0, 3.0
+            usable_w = max(1.0, w - pad_x * 2)
+            usable_h = max(1.0, h - pad_top - pad_bot)
+            step = usable_w / max(1, n - 1)
+
+            line_path = QPainterPath()
+            for i, v in enumerate(vals):
+                x = pad_x + i * step
+                y = pad_top + usable_h * (1.0 - min(1.0, max(0.0, v / peak)))
+                if i == 0:
+                    line_path.moveTo(QPointF(x, y))
+                else:
+                    line_path.lineTo(QPointF(x, y))
+
+            fill_path = QPainterPath(line_path)
+            fill_path.lineTo(QPointF(pad_x + (n - 1) * step, h - pad_bot))
+            fill_path.lineTo(QPointF(pad_x, h - pad_bot))
+            fill_path.closeSubpath()
+            p.fillPath(fill_path, QColor(*fill_rgba))
+            p.setPen(QPen(QColor(stroke_hex), 1.4))
+            p.drawPath(line_path)
+
+        _draw_series(self._in, "#38bdf8", (56, 189, 248, 28))
+        _draw_series(self._out, "#f59e0b", (245, 158, 11, 34))
+
+        # Scale label (top-right)
+        p.setPen(QColor("#525252"))
+        p.setFont(QFont("Consolas", 8))
+        p.drawText(w - 64, 11, f"{peak}{self._unit}")
+
+        # Outer 1px border
+        p.setPen(QPen(QColor("#1c1c1c"), 1))
+        p.drawRect(0, 0, w - 1, h - 1)
+        p.end()
+
+
+class TrafficOverlay(QWidget):
+    """Separate always-on-top overlay with 2 live graphs: OUT/IN packets and byte sizes."""
+
+    def __init__(self, on_moved=None):
+        super().__init__(
+            None,
+            Qt.Window
+            | Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.WindowDoesNotAcceptFocus,
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self._on_moved = on_moved
+        self._scale = 1.0
+        self._locked = False
+        self._free_resize = False
+        self._drag_offset: QPoint | None = None
+
+        self._out_rate_hist: deque[int] = deque([0] * 60, maxlen=60)
+        self._in_rate_hist: deque[int] = deque([0] * 60, maxlen=60)
+
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(1, 1, 1, 1)
+        self._outer.setSizeConstraint(QLayout.SetFixedSize)
+
+        self._box = QFrame()
+        self._box.setObjectName("OverlayBox")
+        self._outer.addWidget(self._box)
+
+        self._box_layout = QVBoxLayout(self._box)
+        self._box_layout.setContentsMargins(10, 8, 10, 8)
+        self._box_layout.setSpacing(6)
+        self._box_layout.setSizeConstraint(QLayout.SetFixedSize)
+
+        # Header + legend
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        self._title_lbl = QLabel("TRAFFIC MONITOR")
+        self._title_lbl.setStyleSheet(
+            'color: #cccccc; font-family: "Consolas", monospace; font-size: 10px; font-weight: 700;'
+        )
+        hdr.addWidget(self._title_lbl)
+        hdr.addStretch(1)
+        self._leg_out = QLabel("● OUT")
+        self._leg_out.setStyleSheet(
+            'color: #f59e0b; font-family: "Consolas", monospace; font-size: 10px; font-weight: 600;'
+        )
+        hdr.addWidget(self._leg_out)
+        self._leg_in = QLabel("● IN")
+        self._leg_in.setStyleSheet(
+            'color: #38bdf8; font-family: "Consolas", monospace; font-size: 10px; font-weight: 600;'
+        )
+        hdr.addWidget(self._leg_in)
+        self._box_layout.addLayout(hdr)
+
+        # Graph 1: Packets/s (OUT / IN)
+        r1 = QHBoxLayout()
+        self._g1_title = QLabel("PACKETS")
+        self._g1_title.setStyleSheet(
+            'color: #666666; font-family: "Consolas", monospace; font-size: 10px;'
+        )
+        r1.addWidget(self._g1_title)
+        r1.addStretch(1)
+        self._g1_val = QLabel("OUT 0/s · IN 0/s")
+        self._g1_val.setStyleSheet(
+            'color: #b5b5b5; font-family: "Consolas", monospace; font-size: 10px;'
+        )
+        r1.addWidget(self._g1_val)
+        self._box_layout.addLayout(r1)
+
+        self._pkt_graph = _DualGraph("/s", fixed_ceil=200)
+        self._box_layout.addWidget(self._pkt_graph, 1)
+
+        # Graph 2: Packet Size (Bytes)
+        r2 = QHBoxLayout()
+        self._g2_title = QLabel("SIZE (BYTES)")
+        self._g2_title.setStyleSheet(
+            'color: #666666; font-family: "Consolas", monospace; font-size: 10px;'
+        )
+        r2.addWidget(self._g2_title)
+        r2.addStretch(1)
+        self._g2_val = QLabel("OUT 0B · IN 0B")
+        self._g2_val.setStyleSheet(
+            'color: #b5b5b5; font-family: "Consolas", monospace; font-size: 10px;'
+        )
+        r2.addWidget(self._g2_val)
+        self._box_layout.addLayout(r2)
+
+        self._size_graph = _DualGraph("B", fixed_ceil=1500)
+        self._box_layout.addWidget(self._size_graph, 1)
+
+        tgrip_row = QHBoxLayout()
+        tgrip_row.setContentsMargins(0, 0, 0, 0)
+        tgrip_row.addStretch(1)
+        self._grip = QSizeGrip(self)
+        self._grip.setFixedSize(12, 12)
+        self._grip.setVisible(False)
+        tgrip_row.addWidget(self._grip)
+        self._box_layout.addLayout(tgrip_row)
+
+        self.setStyleSheet(
+            'QFrame#OverlayBox { background-color: rgba(5, 5, 5, 240); border: 1px solid #222222; border-radius: 4px; }'
+        )
+        self.set_scale(1.0)
+        self.move(36, 170)
+
+    def set_scale(self, scale: float):
+        scale = max(0.7, min(2.0, round(float(scale), 2)))
+        self._scale = scale
+        if not self._free_resize:
+            gw = max(180, round(250 * scale))
+            gh = max(44, round(58 * scale))
+            self._pkt_graph.setFixedSize(gw, gh)
+            self._size_graph.setFixedSize(gw, gh)
+            self._outer.invalidate()
+            self._outer.activate()
+            self.adjustSize()
+
+    def set_free_resize(self, enabled: bool, saved_size: list[int] | None = None):
+        self._free_resize = bool(enabled)
+        self._grip.setVisible(self._free_resize)
+        if self._free_resize:
+            self._outer.setSizeConstraint(QLayout.SetDefaultConstraint)
+            self._box_layout.setSizeConstraint(QLayout.SetDefaultConstraint)
+            self._box.setMinimumSize(0, 0)
+            self._box.setMaximumSize(16777215, 16777215)
+            for g in (self._pkt_graph, self._size_graph):
+                g.setMinimumSize(180, 48)
+                g.setMaximumSize(16777215, 16777215)
+            self.setMinimumSize(220, 170)
+            self.setMaximumSize(1600, 1000)
+            if saved_size and len(saved_size) == 2:
+                self.resize(max(220, int(saved_size[0])), max(170, int(saved_size[1])))
+            else:
+                self.resize(400, 280)
+            self._outer.invalidate()
+            self._outer.activate()
+        else:
+            self._outer.setSizeConstraint(QLayout.SetFixedSize)
+            self._box_layout.setSizeConstraint(QLayout.SetFixedSize)
+            self.set_scale(self._scale)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._free_resize and self._on_moved is not None and self.isVisible():
+            self._on_moved()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_win32_styles()
+
+    def set_click_through(self, locked: bool):
+        self._locked = bool(locked)
+        self._apply_win32_styles()
+
+    def _apply_win32_styles(self):
+        _apply_overlay_win32(self, self._locked)
+
+    def mousePressEvent(self, event):
+        if self._locked:
+            return
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = (
+                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            )
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._locked:
+            return
+        if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._locked:
+            self._drag_offset = None
+            return
+        was_dragging = self._drag_offset is not None
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+        if was_dragging and self._on_moved is not None:
+            self._on_moved()
+
+    def push_sample(
+        self, out_pkts: int, in_pkts: int, out_sizes: list[int], in_sizes: list[int]
+    ):
+        # Convert 100ms bucket count to packets/sec
+        out_rate = out_pkts * 10
+        in_rate = in_pkts * 10
+        self._out_rate_hist.append(out_rate)
+        self._in_rate_hist.append(in_rate)
+        self._pkt_graph.set_series(list(self._out_rate_hist), list(self._in_rate_hist))
+        self._g1_val.setText(f"OUT {out_rate}/s · IN {in_rate}/s")
+
+        # Pad size histories to 60 points for smooth graph rendering
+        os_pad = ([0] * max(0, 60 - len(out_sizes))) + out_sizes[-60:]
+        is_pad = ([0] * max(0, 60 - len(in_sizes))) + in_sizes[-60:]
+        self._size_graph.set_series(os_pad, is_pad)
+        last_o = out_sizes[-1] if out_sizes else 0
+        last_i = in_sizes[-1] if in_sizes else 0
+        self._g2_val.setText(f"OUT {last_o}B · IN {last_i}B")
+
+
 class App(QWidget):
     def __init__(self):
         super().__init__(
@@ -993,9 +1394,17 @@ class App(QWidget):
         self.overlays: dict[str, bool] = {m: (m == "toggle") for m in MODES}
         self.buffer_packets = False
         self.protocol = "all"
+        self.max_active_on = False
+        self._max_active_str = "12"
+        self._active_since: float | None = None
         self.overlay_scale = 1.0
         self.overlay_locked = False
+        self.overlay_second_mon = False
+        self.traffic_overlay_on = False
         self._overlay_pos: list[int] | None = None
+        self._overlay_free_size: list[int] | None = None
+        self._traffic_overlay_pos: list[int] | None = None
+        self._traffic_free_size: list[int] | None = None
         self._window_geometry: list[int] | None = None
         self._duration_str = "5.0"
         self._cycle_on_str = "3000"
@@ -1042,12 +1451,29 @@ class App(QWidget):
 
         self.overlay = Overlay(on_moved=self._save_config)
         self.overlay.set_scale(self.overlay_scale)
+        self.overlay.set_free_resize(self.overlay_second_mon, self._overlay_free_size)
         self.overlay.set_click_through(self.overlay_locked)
         if self._overlay_pos and len(self._overlay_pos) == 2:
             ox, oy = _clamp_to_screens(
                 int(self._overlay_pos[0]), int(self._overlay_pos[1])
             )
             self.overlay.move(ox, oy)
+
+        self.traffic_overlay = TrafficOverlay(on_moved=self._save_config)
+        self.traffic_overlay.set_scale(self.overlay_scale)
+        self.traffic_overlay.set_free_resize(
+            self.overlay_second_mon, self._traffic_free_size
+        )
+        self.traffic_overlay.set_click_through(self.overlay_locked)
+        if self._traffic_overlay_pos and len(self._traffic_overlay_pos) == 2:
+            tx, ty = _clamp_to_screens(
+                int(self._traffic_overlay_pos[0]), int(self._traffic_overlay_pos[1])
+            )
+            self.traffic_overlay.move(tx, ty)
+        if self.traffic_overlay_on:
+            net.start_monitor(list(self.selected_paths), self.protocol)
+            self.traffic_overlay.show()
+
         self._refresh_status_ui()
 
         self._register_hotkeys()
@@ -1079,8 +1505,22 @@ class App(QWidget):
                 pass
 
     def _on_ui_tick(self):
+        self._topmost_tick = getattr(self, "_topmost_tick", 0) + 1
+        if self._topmost_tick >= 2:
+            self._topmost_tick = 0
+            if hasattr(self, "overlay"):
+                _raise_overlay_topmost(self.overlay)
+            if hasattr(self, "traffic_overlay"):
+                _raise_overlay_topmost(self.traffic_overlay)
+        if self.max_active_on and self._active_since is not None:
+            if time.monotonic() - self._active_since >= self._parsed_max_active_s():
+                self._active_since = None
+                self._reset_all_modes()
         if self._net_active or any(c["running"] for c in self._cycle_state.values()):
             self._refresh_status_ui()
+        if self.traffic_overlay_on and hasattr(self, "traffic_overlay"):
+            op, ip, osz, isz = net.consume_monitor_tick()
+            self.traffic_overlay.push_sample(op, ip, osz, isz)
 
     # ---------------- Saved settings ----------------
     @staticmethod
@@ -1133,6 +1573,11 @@ class App(QWidget):
         if isinstance(data.get("buffer_packets"), bool):
             self.buffer_packets = data["buffer_packets"]
 
+        if isinstance(data.get("max_active_on"), bool):
+            self.max_active_on = data["max_active_on"]
+        if "max_active_s" in data:
+            self._max_active_str = str(data["max_active_s"])
+
         if data.get("protocol") in ("all", "udp", "tcp"):
             self.protocol = data["protocol"]
 
@@ -1144,6 +1589,28 @@ class App(QWidget):
         if isinstance(data.get("overlay_locked"), bool):
             self.overlay_locked = data["overlay_locked"]
 
+        if isinstance(data.get("overlay_second_mon"), bool):
+            self.overlay_second_mon = data["overlay_second_mon"]
+
+        if isinstance(data.get("traffic_overlay"), bool):
+            self.traffic_overlay_on = data["traffic_overlay"]
+
+        ovl_fsz = data.get("overlay_free_size")
+        if (
+            isinstance(ovl_fsz, list)
+            and len(ovl_fsz) == 2
+            and all(isinstance(v, (int, float)) for v in ovl_fsz)
+        ):
+            self._overlay_free_size = [int(ovl_fsz[0]), int(ovl_fsz[1])]
+
+        tr_fsz = data.get("traffic_free_size")
+        if (
+            isinstance(tr_fsz, list)
+            and len(tr_fsz) == 2
+            and all(isinstance(v, (int, float)) for v in tr_fsz)
+        ):
+            self._traffic_free_size = [int(tr_fsz[0]), int(tr_fsz[1])]
+
         ovl_pos = data.get("overlay_pos")
         if (
             isinstance(ovl_pos, list)
@@ -1151,6 +1618,14 @@ class App(QWidget):
             and all(isinstance(v, (int, float)) for v in ovl_pos)
         ):
             self._overlay_pos = [int(ovl_pos[0]), int(ovl_pos[1])]
+
+        tr_pos = data.get("traffic_overlay_pos")
+        if (
+            isinstance(tr_pos, list)
+            and len(tr_pos) == 2
+            and all(isinstance(v, (int, float)) for v in tr_pos)
+        ):
+            self._traffic_overlay_pos = [int(tr_pos[0]), int(tr_pos[1])]
 
         win_geo = data.get("window_geometry")
         if (
@@ -1197,6 +1672,21 @@ class App(QWidget):
             if hasattr(self, "overlay")
             else self._overlay_pos
         )
+        ovl_fsz = (
+            [self.overlay.width(), self.overlay.height()]
+            if (hasattr(self, "overlay") and self.overlay_second_mon)
+            else self._overlay_free_size
+        )
+        tr_pos = (
+            [self.traffic_overlay.x(), self.traffic_overlay.y()]
+            if hasattr(self, "traffic_overlay")
+            else self._traffic_overlay_pos
+        )
+        tr_fsz = (
+            [self.traffic_overlay.width(), self.traffic_overlay.height()]
+            if (hasattr(self, "traffic_overlay") and self.overlay_second_mon)
+            else self._traffic_free_size
+        )
         win_geo = (
             [self.x(), self.y(), self.width(), self.height()]
             if self.isVisible()
@@ -1207,9 +1697,16 @@ class App(QWidget):
             "overlays": self.overlays,
             "overlay_scale": self.overlay_scale,
             "overlay_locked": self.overlay_locked,
+            "overlay_second_mon": self.overlay_second_mon,
             "overlay_pos": ovl_pos,
+            "overlay_free_size": ovl_fsz,
+            "traffic_overlay": self.traffic_overlay_on,
+            "traffic_overlay_pos": tr_pos,
+            "traffic_free_size": tr_fsz,
             "window_geometry": win_geo,
             "buffer_packets": self.buffer_packets,
+            "max_active_on": self.max_active_on,
+            "max_active_s": self._max_active_str,
             "protocol": self.protocol,
             "selected_paths": sorted(self.selected_paths),
             "saved_apps": list(self.saved_apps),
@@ -1318,9 +1815,11 @@ class App(QWidget):
         div1.setObjectName("Divider")
         body_layout.addWidget(div1)
 
-        # ---- Control Strip: Protocol, Packet Buffer & Overlay Size/Lock ----
-        ctrl_row1 = QHBoxLayout()
-        ctrl_row1.setContentsMargins(2, 0, 2, 0)
+        # ---- Separated Strip 1: Network Controls (Protocol / Buffer / Max) ----
+        net_strip = QFrame()
+        net_strip.setObjectName("StripBox")
+        ctrl_row1 = QHBoxLayout(net_strip)
+        ctrl_row1.setContentsMargins(10, 6, 10, 6)
         ctrl_row1.setSpacing(6)
 
         proto_lbl = QLabel("Protocol")
@@ -1339,48 +1838,82 @@ class App(QWidget):
 
         ctrl_row1.addStretch(1)
 
-        buf_lbl = QLabel("Packet Buffer")
+        buf_grp = QFrame()
+        buf_grp.setObjectName("ControlGroup")
+        buf_gl = QHBoxLayout(buf_grp)
+        buf_gl.setContentsMargins(7, 2, 4, 2)
+        buf_gl.setSpacing(6)
+        buf_lbl = QLabel("Buffer")
         buf_lbl.setObjectName("ModeName")
-        ctrl_row1.addWidget(buf_lbl)
-        buf_hint = QLabel("Queue & burst")
-        buf_hint.setObjectName("Muted")
-        ctrl_row1.addWidget(buf_hint)
-
+        buf_gl.addWidget(buf_lbl)
         self.buf_btn = QPushButton()
         self.buf_btn.setObjectName("SwitchBtn")
         self.buf_btn.setCheckable(True)
         self.buf_btn.setCursor(Qt.PointingHandCursor)
-        self.buf_btn.setFixedWidth(56)
-        self.buf_btn.setFixedHeight(22)
+        self.buf_btn.setFixedWidth(44)
+        self.buf_btn.setFixedHeight(20)
+        self.buf_btn.setToolTip("Packet Buffer: queue packets & burst on release")
         self.buf_btn.clicked.connect(self._on_buffer_toggled)
-        ctrl_row1.addWidget(self.buf_btn)
+        buf_gl.addWidget(self.buf_btn)
+        ctrl_row1.addWidget(buf_grp)
 
-        body_layout.addLayout(ctrl_row1)
+        max_grp = QFrame()
+        max_grp.setObjectName("ControlGroup")
+        max_gl = QHBoxLayout(max_grp)
+        max_gl.setContentsMargins(7, 2, 4, 2)
+        max_gl.setSpacing(5)
+        max_lbl = QLabel("Max")
+        max_lbl.setObjectName("ModeName")
+        max_gl.addWidget(max_lbl)
 
-        ovl_row = QHBoxLayout()
-        ovl_row.setContentsMargins(2, 0, 2, 0)
+        self.max_active_input = QLineEdit(self._max_active_str)
+        self.max_active_input.setObjectName("NumInput")
+        self.max_active_input.setFixedSize(40, 20)
+        self.max_active_input.setToolTip("Auto-disable all active modes after X seconds")
+        self.max_active_input.textChanged.connect(self._on_timing_changed)
+        self.max_active_input.editingFinished.connect(self._on_timing_committed)
+        max_gl.addWidget(self.max_active_input)
+
+        max_unit = QLabel("s")
+        max_unit.setObjectName("Muted")
+        max_gl.addWidget(max_unit)
+
+        self.max_active_btn = QPushButton()
+        self.max_active_btn.setObjectName("SwitchBtn")
+        self.max_active_btn.setCheckable(True)
+        self.max_active_btn.setCursor(Qt.PointingHandCursor)
+        self.max_active_btn.setFixedWidth(44)
+        self.max_active_btn.setFixedHeight(20)
+        self.max_active_btn.setToolTip("Enable/disable max active duration auto-off")
+        self.max_active_btn.clicked.connect(self._on_max_active_toggled)
+        max_gl.addWidget(self.max_active_btn)
+        ctrl_row1.addWidget(max_grp)
+
+        body_layout.addWidget(net_strip)
+
+        # ---- Separated Strip 2: Overlay Controls ----
+        ovl_strip = QFrame()
+        ovl_strip.setObjectName("StripBox")
+        ovl_row = QHBoxLayout(ovl_strip)
+        ovl_row.setContentsMargins(10, 6, 10, 6)
         ovl_row.setSpacing(6)
 
         ovl_lbl = QLabel("Overlay")
         ovl_lbl.setObjectName("ModeName")
         ovl_row.addWidget(ovl_lbl)
 
-        ovl_hint = QLabel("Size & click-through lock")
-        ovl_hint.setObjectName("Muted")
-        ovl_row.addWidget(ovl_hint)
-
         ovl_row.addStretch(1)
 
         dec_btn = QPushButton("−")
         dec_btn.setObjectName("FlatBtn")
-        dec_btn.setFixedSize(26, 22)
+        dec_btn.setFixedSize(24, 22)
         dec_btn.setCursor(Qt.PointingHandCursor)
         dec_btn.clicked.connect(lambda: self._step_overlay_scale(-0.1))
         ovl_row.addWidget(dec_btn)
 
         self.ovl_scale_lbl = QLabel()
         self.ovl_scale_lbl.setAlignment(Qt.AlignCenter)
-        self.ovl_scale_lbl.setFixedWidth(44)
+        self.ovl_scale_lbl.setFixedWidth(40)
         self.ovl_scale_lbl.setStyleSheet(
             'font-family: "Consolas", "Cascadia Mono", monospace; font-size: 11px; color: #d4d4d4;'
         )
@@ -1388,7 +1921,7 @@ class App(QWidget):
 
         inc_btn = QPushButton("+")
         inc_btn.setObjectName("FlatBtn")
-        inc_btn.setFixedSize(26, 22)
+        inc_btn.setFixedSize(24, 22)
         inc_btn.setCursor(Qt.PointingHandCursor)
         inc_btn.clicked.connect(lambda: self._step_overlay_scale(0.1))
         ovl_row.addWidget(inc_btn)
@@ -1397,13 +1930,33 @@ class App(QWidget):
         self.ovl_lock_btn = QPushButton()
         self.ovl_lock_btn.setObjectName("SwitchBtn")
         self.ovl_lock_btn.setCheckable(True)
-        self.ovl_lock_btn.setFixedSize(68, 22)
+        self.ovl_lock_btn.setFixedSize(62, 22)
         self.ovl_lock_btn.setCursor(Qt.PointingHandCursor)
         self.ovl_lock_btn.setToolTip("Lock overlay (click-through in games)")
         self.ovl_lock_btn.clicked.connect(self._on_overlay_lock_toggled)
         ovl_row.addWidget(self.ovl_lock_btn)
 
-        body_layout.addLayout(ovl_row)
+        self.second_mon_btn = QPushButton()
+        self.second_mon_btn.setObjectName("SwitchBtn")
+        self.second_mon_btn.setCheckable(True)
+        self.second_mon_btn.setFixedSize(68, 22)
+        self.second_mon_btn.setCursor(Qt.PointingHandCursor)
+        self.second_mon_btn.setToolTip(
+            "2nd Monitor mode: unlock free drag-resize on overlays and move to 2nd screen"
+        )
+        self.second_mon_btn.clicked.connect(self._on_second_mon_toggled)
+        ovl_row.addWidget(self.second_mon_btn)
+
+        self.graphs_btn = QPushButton()
+        self.graphs_btn.setObjectName("SwitchBtn")
+        self.graphs_btn.setCheckable(True)
+        self.graphs_btn.setFixedSize(72, 22)
+        self.graphs_btn.setCursor(Qt.PointingHandCursor)
+        self.graphs_btn.setToolTip("Toggle live OUT/IN packets & byte-size graphs overlay")
+        self.graphs_btn.clicked.connect(self._on_traffic_overlay_toggled)
+        ovl_row.addWidget(self.graphs_btn)
+
+        body_layout.addWidget(ovl_strip)
 
         div2 = QFrame()
         div2.setObjectName("Divider")
@@ -1582,9 +2135,12 @@ class App(QWidget):
         root_layout.addLayout(foot_row)
 
         self._sync_buffer_ui()
+        self._sync_max_active_ui()
         self._sync_proto_ui()
         self._sync_overlay_scale_ui()
         self._sync_overlay_lock_ui()
+        self._sync_second_mon_ui()
+        self._sync_graphs_ui()
         self._sync_hotkey_buttons()
         self._root.installEventFilter(self)
 
@@ -1604,12 +2160,27 @@ class App(QWidget):
             return
         self.protocol = val
         self._sync_proto_ui()
+        if self.traffic_overlay_on:
+            net.update_monitor_targets(list(self.selected_paths), self.protocol)
         self._save_config()
         self._reconcile_network()
 
     def _sync_buffer_ui(self):
         self.buf_btn.setChecked(self.buffer_packets)
         self.buf_btn.setText("ON" if self.buffer_packets else "OFF")
+
+    def _sync_max_active_ui(self):
+        self.max_active_btn.setChecked(self.max_active_on)
+        self.max_active_btn.setText("ON" if self.max_active_on else "OFF")
+
+    def _on_max_active_toggled(self, checked: bool):
+        self.max_active_on = bool(checked)
+        self._sync_max_active_ui()
+        if self.max_active_on and (
+            self._net_active or any(c["running"] for c in self._cycle_state.values())
+        ):
+            self._active_since = time.monotonic()
+        self._save_config()
 
     def _sync_overlay_scale_ui(self):
         self.ovl_scale_lbl.setText(f"{round(self.overlay_scale * 100)}%")
@@ -1622,6 +2193,8 @@ class App(QWidget):
         self._sync_overlay_scale_ui()
         if hasattr(self, "overlay"):
             self.overlay.set_scale(self.overlay_scale)
+        if hasattr(self, "traffic_overlay"):
+            self.traffic_overlay.set_scale(self.overlay_scale)
         self._save_config()
 
     def _sync_overlay_lock_ui(self):
@@ -1633,6 +2206,55 @@ class App(QWidget):
         self._sync_overlay_lock_ui()
         if hasattr(self, "overlay"):
             self.overlay.set_click_through(self.overlay_locked)
+        if hasattr(self, "traffic_overlay"):
+            self.traffic_overlay.set_click_through(self.overlay_locked)
+        self._save_config()
+
+    def _sync_second_mon_ui(self):
+        self.second_mon_btn.setChecked(self.overlay_second_mon)
+        self.second_mon_btn.setText("2ND MON" if not self.overlay_second_mon else "2ND ON")
+
+    def _on_second_mon_toggled(self, checked: bool):
+        self.overlay_second_mon = bool(checked)
+        self._sync_second_mon_ui()
+        if hasattr(self, "overlay"):
+            self.overlay.set_free_resize(
+                self.overlay_second_mon, self._overlay_free_size
+            )
+        if hasattr(self, "traffic_overlay"):
+            self.traffic_overlay.set_free_resize(
+                self.overlay_second_mon, self._traffic_free_size
+            )
+        if self.overlay_second_mon:
+            screens = QApplication.screens()
+            if len(screens) > 1:
+                primary = QApplication.primaryScreen()
+                sec = next((s for s in screens if s != primary), screens[1])
+                sg = sec.availableGeometry()
+                pg = primary.availableGeometry()
+                if hasattr(self, "overlay") and pg.contains(self.overlay.pos()):
+                    self.overlay.move(sg.left() + 40, sg.top() + 40)
+                if hasattr(self, "traffic_overlay") and pg.contains(
+                    self.traffic_overlay.pos()
+                ):
+                    self.traffic_overlay.move(sg.left() + 40, sg.top() + 210)
+        self._save_config()
+
+    def _sync_graphs_ui(self):
+        self.graphs_btn.setChecked(self.traffic_overlay_on)
+        self.graphs_btn.setText("GRAPHS" if not self.traffic_overlay_on else "GRAPHS ON")
+
+    def _on_traffic_overlay_toggled(self, checked: bool):
+        self.traffic_overlay_on = bool(checked)
+        self._sync_graphs_ui()
+        if self.traffic_overlay_on:
+            net.start_monitor(list(self.selected_paths), self.protocol)
+            if hasattr(self, "traffic_overlay"):
+                self.traffic_overlay.show()
+        else:
+            net.stop_monitor()
+            if hasattr(self, "traffic_overlay"):
+                self.traffic_overlay.hide()
         self._save_config()
 
     def _sync_hotkey_buttons(self):
@@ -1671,6 +2293,7 @@ class App(QWidget):
         self._cycle_off_str = self.cycle_off_input.text()
         self._delay_ms_str = self.delay_input.text()
         self._loss_pct_str = self.loss_input.text()
+        self._max_active_str = self.max_active_input.text()
 
     def _on_timing_committed(self):
         self._on_timing_changed()
@@ -1687,6 +2310,8 @@ class App(QWidget):
     def _clear_saved_apps(self):
         self.saved_apps.clear()
         self.selected_paths.clear()
+        if self.traffic_overlay_on:
+            net.update_monitor_targets([], self.protocol)
         self._save_config()
         self._render_app_list()
 
@@ -1753,6 +2378,8 @@ class App(QWidget):
             self.selected_paths.discard(path)
             item.setForeground(QColor("#bcbcbc"))
         self._update_target_summary()
+        if self.traffic_overlay_on:
+            net.update_monitor_targets(list(self.selected_paths), self.protocol)
         self._save_config()
 
     def _browse_app(self):
@@ -1767,6 +2394,8 @@ class App(QWidget):
         path = os.path.normpath(path)
         self._app_map[path] = os.path.basename(path)
         self.selected_paths.add(path)
+        if self.traffic_overlay_on:
+            net.update_monitor_targets(list(self.selected_paths), self.protocol)
         self._save_config()
         self._render_app_list()
 
@@ -2228,6 +2857,12 @@ class App(QWidget):
         except ValueError:
             return 25.0
 
+    def _parsed_max_active_s(self) -> float:
+        try:
+            return max(0.2, float(self._max_active_str.replace(",", ".")))
+        except ValueError:
+            return 12.0
+
     def _compute_dir_specs(self) -> tuple[dict, dict]:
         def _cut_for(side: str) -> bool:
             return (
@@ -2295,6 +2930,8 @@ class App(QWidget):
                         protocol=self.protocol,
                     )
                     self._net_active = True
+                    if self._active_since is None:
+                        self._active_since = time.monotonic()
                 except Exception as exc:
                     for key in self._slot_active:
                         self._slot_active[key] = False
@@ -2303,6 +2940,7 @@ class App(QWidget):
                         cs["cut"] = False
                         cs["stop"].set()
                     self._net_active = False
+                    self._active_since = None
                     msg = str(exc)
                     self._ui_queue.put(
                         lambda m=msg: QMessageBox.critical(
@@ -2311,6 +2949,8 @@ class App(QWidget):
                     )
             else:
                 self._net_active = False
+                if not any(c["running"] for c in self._cycle_state.values()):
+                    self._active_since = None
                 try:
                     net.restore_apps()
                 except Exception:
@@ -2420,14 +3060,29 @@ class App(QWidget):
             self.overlay.close()
         except Exception:
             pass
+        try:
+            self.traffic_overlay.close()
+        except Exception:
+            pass
 
 
 def main():
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("NetCutter.App")
+    except Exception:
+        pass
     qt_app = QApplication(sys.argv)
     qt_app.setStyleSheet(APP_QSS)
     qt_app.setFont(QFont("Segoe UI", 9))
 
+    ico_path = _resource_path("netcutter.ico")
+    icon = QIcon(ico_path) if os.path.isfile(ico_path) else QIcon()
+    if not icon.isNull():
+        qt_app.setWindowIcon(icon)
+
     win = App()
+    if not icon.isNull():
+        win.setWindowIcon(icon)
     win.show()
     sys.exit(qt_app.exec())
 

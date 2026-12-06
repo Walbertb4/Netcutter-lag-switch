@@ -3,12 +3,13 @@ from PyInstaller.utils.hooks import collect_data_files
 
 # Keep WinDivert64.dll and WinDivert64.sys side-by-side in pydivert/windivert_dll
 pydivert_datas = collect_data_files('pydivert', includes=['windivert_dll/*'])
+app_datas = pydivert_datas + [('netcutter.ico', '.')]
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=pydivert_datas,
+    datas=app_datas,
     hiddenimports=['pydivert'],
     hookspath=[],
     hooksconfig={},
@@ -61,6 +62,7 @@ exe = EXE(
     a.datas,
     [],
     name='NetCutter',
+    icon='netcutter.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
